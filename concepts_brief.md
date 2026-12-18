@@ -1687,6 +1687,15 @@ None of these have a baseline today.
     exactly one end hook runs per message. `update_status` is removed. There is no `on_retry`,
     because DBOS retries inside a step. See `dbos_patterns_for_beacon.md` section 9.
 
+37. **Pipelines, queues and workers (2026-12-18).** Each channel names its workflow in YAML
+    (`pipeline: new_ticket | existing_ticket`); steps are shared. Each channel has its own
+    queues, `pull:<channel>` and `messages:<channel>`, so one channel can't take another's
+    slots. Workers are listed in YAML with the channels they serve; each has a fixed, unique
+    name from its systemd unit and listens only to its channels' queues. Every queue has
+    exactly one worker, checked at start-up. Phase 1 runs one worker. Recovery works per
+    worker by name on one machine; more than one machine means revisiting Conductor. See
+    `dbos_patterns_for_beacon.md`.
+
 **Superseded first-review text:** Analysis items 2 (per-app threshold
 location), 9 (setting changed knowledge aside), 11 (approval inside
 ServiceNow), and 13 (monitoring mail is now treated as noise in the draft;
