@@ -1,0 +1,404 @@
+# How DBOS patterns fit Beacon
+
+* **Author:** pjsaran
+* **Date:** 2026-12-18
+* **Status:** Proposal. Builds on decision 35 (adopt DBOS) in `concepts_brief.md`.
+
+## 1. What I read
+
+* The queue patterns page (`docs.dbos.dev/python/examples/queue-patterns`): fair queueing,
+  rate limiting, debouncing.
+* Five example apps in detail:
+  * Document Ingestion Pipeline: one workflow per item, fanned out onto a queue.
+  * Human-in-the-Loop Agent Inbox: workflows that wait for a person.
+  * Reliable Customer Service Agent: approval by email link.
+  * Fault-Tolerant Checkout: idempotency key used as the workflow ID.
+  * the queue patterns app itself.
+* The installed `dbos` 3.8.0 package, to check signatures the pages don't show (schedules,
+  debouncer, events).
+
+**What the docs don't cover.** No example polls an inbox or runs a scheduled sync. Those two
+parts of Beacon are my own design below, built from the schedule API in the package. I did not
+read the Queue Worker, Outbox, Scouts or Slackbot examples.
+
+## 2. The shape of Beacon on DBOS
+
+Two processes on the one EC2 instance, each its own systemd service:
+
+| Process | What it runs | DBOS role |
+|---|---|---|
+| `beacon-web` | FastAPI: screens, approvals, admin actions | Does not run workflows. Starts them through `DBOSClient` (enqueue, send, list). |
+| `beacon-worker` | All queues and schedules | `DBOS.launch()` with a fixed `executor_id` and Beacon-set `application_version`. |
+
+**Why split:** restarting or redeploying the web UI never interrupts a running workflow, and
+schedules can only fire in one place. The cost is a second systemd unit. One process with
+`DBOS(fastapi=app)` also works and is simpler; the split is a preference, not a requirement.
+
+Four queues and two schedules:
+
+```
+ every 30 s (per channel)            nightly, off by default
+        │                                     │
+        ▼                                     ▼
+ [queue: poll]                         [queue: sync]
+ poll_channel(channel_id)              sync_services()
+   one at a time per channel             one at a time, duplicates refused
+        │ enqueues one workflow per new message
+        ▼
+ [queue: messages]
+ process_message(raw_id)
+   one at a time per conversation, 4 at once overall
+        │ enqueues when the ticket is saved
+        ▼
+ [queue: filing]
+ file_message(raw_id)
+   tag + move in Outlook; retries for hours if Outlook is down
+```
+
+## 3. Each pattern, and where it goes in Beacon
+
+### 3.1 Polling the inbox: a schedule that feeds a queue
+
+DBOS schedules take a cron string with **seconds** (6 fields), so a 30-second poll is
+`"*/30 * * * * *"`. The schedule can put each run on a queue (`queue_name`,
+`queue_partition_key`).
+
+```python
+DBOS.register_queue("poll", partition_concurrency=1)   # one poll per channel at a time
+
+for ch in CHANNELS.values():
+    if isinstance(ch, PolledChannel):
+        DBOS.create_schedule(
+            schedule_name=f"poll:{ch.id}",
+            workflow_fn=poll_channel,
+            schedule="*/30 * * * * *",
+            context=ch.id,                 # passed to the workflow
+            queue_name="poll",
+            queue_partition_key=ch.id,
+        )
+
+@DBOS.workflow()
+def poll_channel(scheduled_at: datetime, channel_id: str):
+    ch = CHANNELS[channel_id]
+    cursor = load_cursor(channel_id)                        # step
+    batch = fetch_step(ch, cursor)                          # step: Graph delta call
+    new_ids = save_raw_and_cursor(channel_id, batch)        # step: ONE DB transaction,
+                                                            #   INSERT ... ON CONFLICT DO NOTHING
+    for raw_id, thread_key in new_ids:
+        with SetEnqueueOptions(queue_partition_key=thread_key or str(raw_id)):
+            with SetWorkflowID(f"msg:{raw_id}"):
+                DBOS.enqueue_workflow("messages", process_message, raw_id)
+```
+
+* **Why a queue for polls:** if one poll takes longer than 30 s, the next one waits instead of
+  reading the same mail at the same time.
+* **Why save mail and cursor in one transaction:** a crash can't move the cursor past mail that
+  was never saved.
+* **The workflow ID `msg:<raw_id>` makes the enqueue safe to repeat.** If the poll crashes
+  after enqueuing and runs again, the same ID is refused, not processed twice. This is the
+  Checkout example's `SetWorkflowID(idempotency_key)` pattern.
+* **One change to the channel interface:** the thread key has to be known when the message is
+  queued, before `normalize` runs. So `fetch` should fill a `thread_key` on each `RawMessage`
+  (Outlook: `conversationId`; an API channel may leave it empty, and Beacon uses the message's
+  own ID instead).
+
+**Trade-off:** a schedule every 30 s writes about 2,900 small workflow rows a day to the DBOS
+tables, many with no mail. That needs the table cleanup checked in the remaining tests. The
+alternative, a single workflow that loops with `DBOS.sleep(30)`, writes one step per loop
+instead and stays forever in one workflow, which a deploy would strand (decision 35's version
+problem). I'd use the schedule.
+
+### 3.2 One email per thread at a time: the partitioned queue
+
+The docs call this "fair queueing". Their example uses two queues and a "manager" workflow
+because they want a per-tenant limit **and** a limit across several servers. Beacon has one
+worker process, so one queue with both settings is enough. The trial project already ran this
+and it passed.
+
+```python
+DBOS.register_queue("messages", worker_concurrency=4, partition_concurrency=1)
+```
+
+This replaces the thread lock we designed (`claim_thread`) completely.
+
+### 3.3 Processing a message: one workflow, ticket first, filing after
+
+```python
+@DBOS.workflow()
+def process_message(raw_id: int):
+    raw, ch = load_message_and_channel(raw_id)
+    status_step(ch, raw, "processing")          # Outlook tag; failure is logged, not fatal
+    msg = normalize_step(ch, raw)               # Message or Noise
+    if isinstance(msg, Noise):
+        record_outcome(raw_id, "noise", msg.reason)
+    else:
+        service = match_service_step(msg)       # DB read; no AI
+        triage  = ai_triage_step(msg, service)  # Foundry; retries; own timeout
+        ticket  = create_ticket_step(raw_id, msg, service, triage)
+                                                # looks up the message ID in ServiceNow first
+        record_outcome(raw_id, "ticket", ticket.number)
+    with SetWorkflowID(f"file:{raw_id}"):
+        DBOS.enqueue_workflow("filing", file_message, raw_id)
+```
+
+```python
+DBOS.register_queue("filing", worker_concurrency=2)
+
+@DBOS.workflow()
+def file_message(raw_id: int):
+    raw, ch = load_message_and_channel(raw_id)
+    outcome = load_outcome(raw_id)
+    finished_step(ch, raw, outcome)   # @DBOS.step(retries_allowed=True, max_attempts=20,
+                                      #   interval_seconds=60, backoff_rate=1.5,
+                                      #   max_interval_seconds=1800)
+```
+
+**Why file in a separate workflow** (dbos_comparison.md, gap 4.2): the `messages` queue holds
+the thread's slot until the workflow ends. If Outlook is down and filing is inside
+`process_message`, the next email in that thread waits for Outlook too. As a separate
+workflow:
+* the thread is free once the ticket is saved;
+* Outlook can be retried for hours without using up the ticket's retries;
+* the cost is one enqueue line and a second row per message.
+
+This is the earlier "process then finalize" split. It's cheap in DBOS because each part
+resumes from its own saved steps. Earlier you preferred one task per message; with DBOS I'd
+make this exception for the Outlook update only.
+
+**Failures:** if `process_message` runs out of retries, DBOS marks it `ERROR`. A small
+`on_failure` equivalent is needed: wrap the body in `try/except`, record the failure in
+Beacon's table, enqueue `file_message` with outcome "error" (tag "Beacon: Error", stay in the
+Inbox), then re-raise.
+
+### 3.4 Service sync: a schedule that is off by default, plus duplicate refusal
+
+```python
+DBOS.register_queue("sync", worker_concurrency=1)
+
+# CLI: beacon sync run [--no-limit]
+with SetEnqueueOptions(deduplication_id="service-sync"):
+    client.enqueue({"queue_name": "sync", "workflow_name": "sync_services", ...})
+```
+
+* The schedule is created only when the YAML turns it on (decision A8: ships off, first run by
+  hand).
+* `deduplication_id` refuses a second sync while one is queued or running (trial test 3).
+
+**Held changes do not wait inside the workflow.** The Agent Inbox and Customer Service examples
+park a workflow on `DBOS.recv(...)` for hours or a week, waiting for a person. Don't do that for
+sync approvals:
+* a sync waiting for approval would block every later sync (the duplicate rule);
+* a deploy changes the version, and a workflow waiting across a deploy is stranded until
+  someone forks it.
+
+Instead the sync workflow writes held changes to Beacon's own table and finishes. The admin's
+Approve button starts a small `apply_held_change(change_id)` workflow.
+
+### 3.5 Rate limiting: not needed now, worth one line as a safety cap
+
+`limiter={"limit": N, "period": S}` caps how many workflows **start** per window, across all
+processes. At about 300 emails a day Beacon is far below any Foundry or ServiceNow quota.
+
+One use worth considering: a cap on the `messages` queue (for example 60 per minute) as a guard
+against a mail storm, such as an auto-reply loop, flooding ServiceNow. The noise rules should
+catch those first, so this is a second line of defence. It is not required.
+
+### 3.6 Debouncing: not for Phase 1
+
+`Debouncer` runs a workflow once, after input stops arriving for a set time. It could later
+merge a burst of follow-up emails in one thread into a single update. Phase 1 never edits
+tickets after creating them, and reply-on-thread behaviour is still open, so there's nothing for
+it to do yet. Revisit with that decision.
+
+### 3.7 Waiting for people: later phases, with care
+
+The Agent Inbox example (`recv` with a timeout, `send` from an endpoint, `set_event` for the
+status shown on screen) is the model for the AI-answer phase: send an answer, wait 24 h,
+follow up. The deploy problem above gets worse when waits last days.
+* **Short waits (minutes):** `recv` is fine.
+* **Long waits (hours to days):** either fork waiting workflows onto the new version as a
+  deploy step (the trial's `stuck` command does this), or keep the state in Beacon's tables and
+  use a schedule that wakes up due follow-ups.
+
+Decide this at the start of that phase, not now.
+
+## 4. What Beacon keeps for itself
+
+* **Status shown on screens.** Read from Beacon's own `messages` / `outcomes` tables, not
+  from DBOS events or DBOS's internal tables, which can change between versions. Use
+  `list_workflows` / `list_workflow_steps` only for an admin "stuck or failed runs" page.
+* **Stop switch and sync switch.** DBOS has no pause; workflows check Beacon's switch at the
+  start and stop cleanly.
+* **Timeouts on every outside call.** Step `timeout_seconds` only works for async steps, so
+  set timeouts on the HTTP clients (Graph, Foundry, ServiceNow) themselves.
+* **The duplicate-ticket check.** Look up the message ID in ServiceNow before creating a ticket.
+  A forked workflow gets a new workflow ID, so the DBOS ID can never be the business key.
+
+## 5. Things in the examples not to copy
+
+* **Document Ingestion** catches errors inside a step and only prints them, so a failed item
+  is recorded as a success. In Beacon a step must raise so DBOS retries it.
+* **Customer Service** approves with a `GET` link in an email. Beacon's approvals are `POST`
+  from a signed-in screen.
+* **Examples call `DBOS.recv` with long timeouts** without saying what happens across a
+  deploy. See 3.4 and 3.7.
+
+## 6. Still to check before building
+
+1. The 30 s schedule on Postgres: table growth per day, and that DBOS's cleanup keeps it in
+   check.
+2. A schedule on a queue with a partition key: that a slow poll makes the next one wait.
+3. Whether a schedule's run IDs are fixed per time slot (so a restart can't double a poll).
+4. Two processes (`beacon-web` enqueueing through `DBOSClient`, `beacon-worker` running).
+5. The JSON serializer with Beacon's step results.
+
+Items 1–4 can be added to the trial project as Tests 6–9.
+
+## 7. Sample file layout and function names
+
+Names are proposals. `services/` and `channels/` hold Beacon's own logic and never import
+`dbos`; only `workflows/` and `worker.py` do. Leaving DBOS later would then mean rewriting
+`workflows/`, not the adapters.
+
+```
+beacon/
+├── config/
+│   ├── channels.yaml            # channel list: kind, mailbox, noise rules, tags, folders
+│   └── services.yaml            # source kind, table, filter, field map, hold rules, schedule
+├── beacon/
+│   ├── worker.py                # beacon-worker entry point (systemd)
+│   ├── web/
+│   │   ├── app.py               # beacon-web entry point: FastAPI, no workflows run here
+│   │   ├── messages.py          # message list and detail screens
+│   │   └── services.py          # service list, held changes, Approve / Reject
+│   ├── cli.py                   # beacon sync run [--no-limit], beacon runs stuck --version V
+│   ├── db/
+│   │   ├── models.py            # raw_messages, outcomes, channel_cursors, services,
+│   │   │                        #   held_changes, switches
+│   │   └── repo.py              # small read/write functions used by steps
+│   ├── channels/
+│   │   ├── base.py              # Channel, PolledChannel, RawMessage, Message, Noise
+│   │   ├── outlook.py           # OutlookChannel (Graph)
+│   │   ├── partner_api.py       # PartnerApiChannel (later)
+│   │   └── registry.py          # CHANNEL_KINDS, CHANNELS, load_channels()
+│   ├── services/
+│   │   ├── base.py              # ServiceSource, SourceRecord
+│   │   ├── servicenow_cmdb.py   # ServiceNowCmdbSource
+│   │   ├── registry.py          # SOURCE_KINDS, load_source()
+│   │   ├── diff.py              # compare source records with Beacon's services
+│   │   └── matching.py          # match_service(msg) -> Service | None
+│   ├── triage/
+│   │   └── ai.py                # ai_triage(msg, service) -> Triage (Foundry)
+│   ├── tickets/
+│   │   └── servicenow.py        # find_ticket_by_message_id(), create_ticket()
+│   └── workflows/
+│       ├── queues.py            # register_queues(), register_schedules()
+│       ├── poll.py              # poll_channel
+│       ├── message.py           # process_message, file_message
+│       └── sync.py              # sync_services, apply_held_change
+```
+
+### 7.1 Start-up: `beacon/worker.py`
+
+```python
+def main():
+    settings = load_settings()                        # env + YAML
+    load_channels(settings.channels_yaml)             # fills CHANNELS
+    DBOS(config={
+        "name": "beacon",
+        "system_database_url": settings.db_url,
+        "executor_id": "beacon-worker-1",             # fixed, so restarts recover own work
+        "application_version": settings.release,      # set by the deploy, not a code hash
+        "serializer": "json",                         # to confirm in tests
+    })
+    DBOS.launch()
+    register_queues()                                 # must come after launch
+    register_schedules(settings)
+    wait_forever()
+```
+
+`beacon/web/app.py` builds a `DBOSClient(system_database_url=...)` and uses it only to enqueue,
+send and list runs.
+
+### 7.2 Queues and schedules: `beacon/workflows/queues.py`
+
+| Function | Does |
+|---|---|
+| `register_queues()` | Registers `poll` (`partition_concurrency=1`), `messages` (`worker_concurrency=4, partition_concurrency=1`), `filing` (`worker_concurrency=2`), `sync` (`worker_concurrency=1`). |
+| `register_schedules(settings)` | One `poll:<channel_id>` schedule per polled channel, every 30 s. A `service-sync` schedule only if `services.yaml` turns it on. |
+
+### 7.3 Channel flow
+
+**`beacon/channels/base.py`**
+
+| Name | Kind | Does |
+|---|---|---|
+| `RawMessage` | dataclass | `id`, `channel_id`, `external_id`, `thread_key`, `received_at`, `payload` |
+| `Message` | dataclass | `title`, `text`, `original_text`, `reporter`, `conversation_key`, `has_external_party`, `hints` |
+| `Noise` | dataclass | `reason` |
+| `Channel.check()` | verb | Can Beacon reach the source? Used by a health screen. |
+| `Channel.normalize(raw)` | verb | `RawMessage` → `Message` or `Noise`. No network calls. |
+| `Channel.update_status(raw, status, outcome=None)` | verb | Show progress at the source. Default does nothing. |
+| `PolledChannel.fetch(cursor)` | verb | Returns `(list[RawMessage], new_cursor)`. Must fill `thread_key`. |
+
+**`beacon/channels/outlook.py`**: `OutlookChannel` implements the four verbs with Graph:
+delta query for `fetch`, HTML to text and noise rules in `normalize`, categories and folder
+moves in `update_status`.
+
+**`beacon/workflows/poll.py`**
+
+| Function | Decorator | Does |
+|---|---|---|
+| `poll_channel(scheduled_at, channel_id)` | `@DBOS.workflow()` | Runs every 30 s per channel, on the `poll` queue. |
+| `load_cursor_step(channel_id)` | `@DBOS.step()` | Reads `channel_cursors`. |
+| `fetch_step(channel_id, cursor)` | `@DBOS.step(retries_allowed=True, max_attempts=3)` | Calls `CHANNELS[channel_id].fetch(cursor)`. |
+| `save_batch_step(channel_id, batch, new_cursor)` | `@DBOS.step()` | One transaction: insert new raw rows (skip existing `external_id`), save cursor. Returns new `(raw_id, thread_key)` pairs. |
+| *(inline)* | | For each new message: `enqueue_workflow("messages", process_message, raw_id)` with workflow ID `msg:<raw_id>` and partition key `thread_key`. |
+
+**`beacon/workflows/message.py`**
+
+| Function | Decorator | Does |
+|---|---|---|
+| `process_message(raw_id)` | `@DBOS.workflow()` | On `messages`. Checks the stop switch, then runs the steps below. On final failure records "error" and still enqueues filing. |
+| `mark_processing_step(raw_id)` | `@DBOS.step()` | `channel.update_status(raw, "processing")`. Logs and carries on if it fails. |
+| `normalize_step(raw_id)` | `@DBOS.step()` | `channel.normalize(raw)`. |
+| `match_service_step(msg)` | `@DBOS.step()` | `matching.match_service(msg)`; none means the default triage group. |
+| `ai_triage_step(msg, service)` | `@DBOS.step(retries_allowed=True, max_attempts=4, backoff_rate=2)` | `ai.ai_triage(...)` → kind, title, summary. |
+| `create_ticket_step(raw_id, msg, service, triage)` | `@DBOS.step(retries_allowed=True, max_attempts=5, backoff_rate=2)` | `find_ticket_by_message_id()` first; create only if none. |
+| `record_outcome_step(raw_id, outcome)` | `@DBOS.step()` | Writes `outcomes` (ticket number, noise reason or error). |
+| `file_message(raw_id)` | `@DBOS.workflow()` | On `filing`, ID `file:<raw_id>`. |
+| `finish_at_source_step(raw_id)` | `@DBOS.step(retries_allowed=True, max_attempts=20, interval_seconds=60, max_interval_seconds=1800)` | `channel.update_status(raw, "finished", outcome)`: tag, then move to a dated folder or stay in the Inbox. |
+
+### 7.4 Service sync flow
+
+**`beacon/services/base.py`**
+
+| Name | Kind | Does |
+|---|---|---|
+| `SourceRecord` | dataclass | `external_id`, `name`, `support_group`, `identifiers`, `fields` (already mapped from YAML) |
+| `ServiceSource.check()` | verb | Can Beacon reach the source with these settings? |
+| `ServiceSource.fetch_all()` | verb | Returns the complete list of records, or raises. Never a partial list (decision S1). |
+
+**`beacon/services/servicenow_cmdb.py`**: `ServiceNowCmdbSource` reads the YAML table and
+filter, pages through the Table API, maps fields, and raises if any page fails.
+
+**`beacon/services/diff.py`**
+
+| Function | Does |
+|---|---|
+| `diff(records, current) -> SyncPlan` | Splits changes into `auto` (new services, low-risk fields) and `held` (support-group changes, removals → retire, anything over the size limit). |
+| `fingerprint(settings) -> str` | Hash of table, filter and mapping. A change holds the whole next sync. |
+
+**`beacon/workflows/sync.py`**
+
+| Function | Decorator | Does |
+|---|---|---|
+| `sync_services(trigger, no_limit=False)` | `@DBOS.workflow()` | On `sync`, `deduplication_id="service-sync"`. Checks the sync switch, then runs the steps below. |
+| `fetch_all_step()` | `@DBOS.step(retries_allowed=True, max_attempts=3)` | `load_source().fetch_all()`. On failure: switch sync off and raise the banner (decision A2). |
+| `plan_step(records)` | `@DBOS.step()` | `diff.diff(...)` against Beacon's `services`; checks fingerprint and size limit (`no_limit` from the CLI skips the limit). |
+| `apply_auto_step(plan)` | `@DBOS.step()` | One transaction: insert new, update low-risk fields. |
+| `hold_changes_step(plan)` | `@DBOS.step()` | Writes `held_changes` rows and the banner. The workflow then ends; it never waits for approval. |
+| `apply_held_change(change_id, decided_by, approve)` | `@DBOS.workflow()` | Started from the Approve / Reject button (ID `held:<change_id>`). Applies or rejects one change, including retire. |
+
+**`beacon/cli.py`**: `beacon sync run [--no-limit]` enqueues `sync_services` through
+`DBOSClient` with the same `deduplication_id`, so a CLI run and a scheduled run can't overlap.
