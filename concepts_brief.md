@@ -1679,6 +1679,14 @@ None of these have a baseline today.
       checking its per-key limit, deduplication, schedules, licence and
       Artifactory availability; then Beacon's own engine.
 
+36. **Channel naming and hooks (2026-12-18).** Replaces the "verbs only" part of decision 34
+    for channels. `PolledChannel` is renamed `PulledChannel`, to pair with `PushedChannel`.
+    Channels keep verbs for what Beacon asks of them (`check`, `fetch`, `start_cursor`,
+    `normalize`, `authenticate`, `parse`) and gain `on_` hooks for what has happened:
+    `on_start`, `on_success`, `on_noise`, `on_failure`. They default to doing nothing, and
+    exactly one end hook runs per message. `update_status` is removed. There is no `on_retry`,
+    because DBOS retries inside a step. See `dbos_patterns_for_beacon.md` section 9.
+
 **Superseded first-review text:** Analysis items 2 (per-app threshold
 location), 9 (setting changed knowledge aside), 11 (approval inside
 ServiceNow), and 13 (monitoring mail is now treated as noise in the draft;

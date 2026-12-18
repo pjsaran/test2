@@ -42,7 +42,7 @@ queue**, with its steps inside it:
         │                                     │
         ▼                                     ▼
  [schedule only, no queue]             [queue: sync]
- poll_channel(channel_id)              sync_services()
+ pull_channel(channel_id)              sync_services()
    one at a time per channel             one at a time, duplicates refused
         │ enqueues one workflow per new message
         ▼
@@ -66,16 +66,16 @@ each slot runs once.
 
 ```python
 for ch in CHANNELS.values():
-    if isinstance(ch, PolledChannel):
+    if isinstance(ch, PulledChannel):
         DBOS.create_schedule(
-            schedule_name=f"poll:{ch.id}",
-            workflow_fn=poll_channel,
+            schedule_name=f"pull:{ch.id}",
+            workflow_fn=pull_channel,
             schedule="*/30 * * * * *",
             context=ch.id,                 # passed to the workflow
         )
 
 @DBOS.workflow()
-def poll_channel(scheduled_at: datetime, channel_id: str):
+def pull_channel(scheduled_at: datetime, channel_id: str):
     ch = CHANNELS[channel_id]
     cursor = load_cursor(channel_id)                        # step
     batch = fetch_step(ch, cursor)                          # step: Graph delta call
@@ -154,12 +154,12 @@ from beacon.tickets import servicenow
 # ---------- steps: each one is checkpointed when called from the workflow ----------
 
 @DBOS.step()                                     # no retries: failure is logged, not fatal
-def mark_processing_step(raw_id: int) -> None:
+def on_start_step(raw_id: int) -> None:
     raw = repo.load_raw(raw_id)
     try:
-        CHANNELS[raw.channel_id].update_status(raw, "processing")
+        CHANNELS[raw.channel_id].on_start(raw)
     except Exception:
-        DBOS.logger.warning("could not tag %s as processing", raw_id)
+        DBOS.logger.warning("on_start failed for %s", raw_id)
 
 @DBOS.step()                                     # no network call, but saved so a resume
 def normalize_step(raw_id: int) -> dict:         #   reuses the same result
@@ -186,21 +186,34 @@ def create_ticket_step(raw_id: int, msg: dict, service: dict | None, triage: dic
 def record_outcome_step(raw_id: int, outcome: dict) -> None:
     repo.save_outcome(ds.sql_session, raw_id, outcome)
 
-@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)
-def finish_at_source_step(raw_id: int, outcome: dict) -> None:
+# The end hooks: exactly one of them runs per message. Same retry budget for all three.
+HOOK_RETRIES = dict(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)
+
+@DBOS.step(**HOOK_RETRIES)
+def on_success_step(raw_id: int, outcome: dict) -> None:
     raw = repo.load_raw(raw_id)
-    CHANNELS[raw.channel_id].update_status(raw, "finished", outcome)
+    CHANNELS[raw.channel_id].on_success(raw, outcome)
+
+@DBOS.step(**HOOK_RETRIES)
+def on_noise_step(raw_id: int, outcome: dict) -> None:
+    raw = repo.load_raw(raw_id)
+    CHANNELS[raw.channel_id].on_noise(raw, outcome)
+
+@DBOS.step(**HOOK_RETRIES)
+def on_failure_step(raw_id: int, outcome: dict) -> None:
+    raw = repo.load_raw(raw_id)
+    CHANNELS[raw.channel_id].on_failure(raw, outcome)
 
 @ds.transaction()
-def record_filing_failed_step(raw_id: int) -> None:
-    repo.mark_filing_failed(ds.sql_session, raw_id)
+def record_hook_failed_step(raw_id: int, hook: str) -> None:
+    repo.mark_hook_failed(ds.sql_session, raw_id, hook)   # shown on the admin screen
 
 # ---------- the workflow: plain Python that calls the steps in order ----------
 
 @DBOS.workflow(max_recovery_attempts=5)
 def process_message(raw_id: int):
+    on_start_step(raw_id)
     try:
-        mark_processing_step(raw_id)
         msg = normalize_step(raw_id)
         if msg["type"] == "noise":
             outcome = {"kind": "noise", "reason": msg["reason"]}
@@ -208,14 +221,18 @@ def process_message(raw_id: int):
             service = match_service_step(msg)
             triage  = ai_triage_step(msg, service)
             ticket  = create_ticket_step(raw_id, msg, service, triage)
-            outcome = {"kind": "ticket", "number": ticket["number"]}
+            outcome = {"kind": "ticket", "number": ticket["number"],
+                       "ticket_type": triage["kind"]}       # "incident" or "request"
     except Exception as e:
         outcome = {"kind": "error", "reason": str(e)}   # a step ran out of retries
     record_outcome_step(raw_id, outcome)
+    end_hook = {"ticket":  on_success_step,
+                "noise":   on_noise_step,
+                "error":   on_failure_step}[outcome["kind"]]
     try:
-        finish_at_source_step(raw_id, outcome)
+        end_hook(raw_id, outcome)
     except Exception:
-        record_filing_failed_step(raw_id)
+        record_hook_failed_step(raw_id, end_hook.__name__)
     if outcome["kind"] == "error":
         raise RuntimeError(outcome["reason"])           # so the run shows as ERROR in DBOS
 ```
@@ -226,14 +243,14 @@ connection; it looks them up from the ID. Returning dicts also keeps the saved r
 with portable JSON (section 8.4).
 
 **What a resume looks like:** if the worker crashes during `create_ticket_step`, then on restart
-DBOS runs `process_message(raw_id)` again from the top. `mark_processing_step`,
+DBOS runs `process_message(raw_id)` again from the top. `on_start_step`,
 `normalize_step`, `match_service_step` and `ai_triage_step` return their saved results
 instantly, with no Outlook or Foundry call. `create_ticket_step` runs again; its ServiceNow
 lookup finds the ticket if the first attempt had created it.
 
 Each step has its own retry settings, so Outlook retries never use up the ticket's retries.
-`finish_at_source_step` gets a short budget: about 5 attempts over 15 minutes. If it still
-fails, it records "filing failed" for the admin screen and the workflow ends normally. The
+The end hooks get a short budget: about 5 attempts over 15 minutes. If one still fails,
+Beacon records "hook failed" for the admin screen and the workflow ends normally. The
 ticket already exists, so nothing is lost; the email just stays in the Inbox untagged until
 someone looks.
 
@@ -350,7 +367,7 @@ beacon/
 │   │   │                        #   held_changes, switches
 │   │   └── repo.py              # small read/write functions used by steps
 │   ├── channels/
-│   │   ├── base.py              # Channel, PolledChannel, RawMessage, Message, Noise
+│   │   ├── base.py              # Channel, PulledChannel, RawMessage, Message, Noise
 │   │   ├── outlook.py           # OutlookChannel (Graph)
 │   │   ├── partner_api.py       # PartnerApiChannel (later)
 │   │   └── registry.py          # CHANNEL_KINDS, CHANNELS, load_channels()
@@ -366,7 +383,7 @@ beacon/
 │   │   └── servicenow.py        # find_ticket_by_message_id(), create_ticket()
 │   └── workflows/
 │       ├── queues.py            # register_queues(), register_schedules()
-│       ├── poll.py              # poll_channel
+│       ├── poll.py              # pull_channel
 │       ├── message.py           # process_message
 │       └── sync.py              # sync_services, apply_held_change
 ```
@@ -398,7 +415,7 @@ send and list runs.
 | Function | Does |
 |---|---|
 | `register_queues()` | Registers `messages` (`worker_concurrency=4, partition_concurrency=1`), `sync` (`worker_concurrency=1`). |
-| `register_schedules(settings)` | One `poll:<channel_id>` schedule per polled channel, every 30 s. A `service-sync` schedule only if `services.yaml` turns it on. |
+| `register_schedules(settings)` | One `pull:<channel_id>` schedule per pulled channel, every 30 s. A `service-sync` schedule only if `services.yaml` turns it on. |
 
 ### 7.3 Channel flow
 
@@ -411,18 +428,22 @@ send and list runs.
 | `Noise` | dataclass | `reason` |
 | `Channel.check()` | verb | Can Beacon reach the source? Used by a health screen. |
 | `Channel.normalize(raw)` | verb | `RawMessage` → `Message` or `Noise`. No network calls. |
-| `Channel.update_status(raw, status, outcome=None)` | verb | Show progress at the source. Default does nothing. |
-| `PolledChannel.fetch(cursor)` | verb | Returns `(list[RawMessage], new_cursor)`. Must fill `thread_key`. |
+| `Channel.on_start(raw)` | hook | Work on this message has begun. Default does nothing. |
+| `Channel.on_success(raw, outcome)` | hook | A ticket was created (`outcome["number"]`). Default does nothing. |
+| `Channel.on_noise(raw, outcome)` | hook | Dropped as noise (`outcome["reason"]`). Default does nothing. |
+| `Channel.on_failure(raw, outcome)` | hook | Gave up after retries (`outcome["reason"]`). Default does nothing. |
+| `PulledChannel.fetch(cursor)` | verb | Returns a `Batch` (messages + next cursor). Must fill `thread_key`. |
+| `PushedChannel.authenticate(headers, body)` / `parse(body, caller)` | verb | Check the caller; turn the request into `RawMessage`s. |
 
 **`beacon/channels/outlook.py`**: `OutlookChannel` implements the four verbs with Graph:
 delta query for `fetch`, HTML to text and noise rules in `normalize`, categories and folder
-moves in `update_status`.
+moves in the hooks.
 
 **`beacon/workflows/poll.py`**
 
 | Function | Decorator | Does |
 |---|---|---|
-| `poll_channel(scheduled_at, channel_id)` | `@DBOS.workflow()` | Runs every 30 s per channel, from its schedule. No queue. |
+| `pull_channel(scheduled_at, channel_id)` | `@DBOS.workflow()` | Runs every 30 s per channel, from its schedule. No queue. |
 | `load_cursor_step(channel_id)` | `@DBOS.step()` | Reads `channel_cursors`. |
 | `fetch_step(channel_id, cursor)` | `@DBOS.step(retries_allowed=True, max_attempts=3)` | Calls `CHANNELS[channel_id].fetch(cursor)`. |
 | `save_batch_step(channel_id, batch, new_cursor)` | `@DBOS.step()` | One transaction: insert new raw rows (skip existing `external_id`), save cursor. Returns new `(raw_id, thread_key)` pairs. |
@@ -433,14 +454,14 @@ moves in `update_status`.
 | Function | Decorator | Does |
 |---|---|---|
 | `process_message(raw_id)` | `@DBOS.workflow()` | On `messages`. Checks the stop switch, then runs the steps below in order. If a ticket step runs out of retries, the outcome is "error" and the last two steps still run. |
-| `mark_processing_step(raw_id)` | `@DBOS.step()` | `channel.update_status(raw, "processing")`. Logs and carries on if it fails. |
+| `on_start_step(raw_id)` | `@DBOS.step()` | `channel.on_start(raw)`. Logs and carries on if it fails. |
 | `normalize_step(raw_id)` | `@DBOS.step()` | `channel.normalize(raw)`. |
 | `match_service_step(msg)` | `@DBOS.step()` | `matching.match_service(msg)`; none means the default triage group. |
 | `ai_triage_step(msg, service)` | `@DBOS.step(retries_allowed=True, max_attempts=4, backoff_rate=2)` | `ai.ai_triage(...)` → kind, title, summary. |
 | `create_ticket_step(raw_id, msg, service, triage)` | `@DBOS.step(retries_allowed=True, max_attempts=5, backoff_rate=2)` | `find_ticket_by_message_id()` first; create only if none. |
 | `record_outcome_step(raw_id, outcome)` | `@DBOS.step()` | Writes `outcomes` (ticket number, noise reason or error). |
-| `record_filing_failed_step(raw_id)` | `@DBOS.step()` | Marks the message "filing failed" for the admin screen. |
-| `finish_at_source_step(raw_id, outcome)` | `@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)` | `channel.update_status(raw, "finished", outcome)`: tag, then move to a dated folder or stay in the Inbox. |
+| `on_success_step` / `on_noise_step` / `on_failure_step(raw_id, outcome)` | `@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)` | Exactly one runs, picked by the outcome. Calls the matching channel hook. |
+| `record_hook_failed_step(raw_id, hook)` | `@ds.transaction()` | Marks "hook failed" for the admin screen. |
 
 ### 7.4 Service sync flow
 
@@ -523,7 +544,7 @@ This replaces "Beacon-set version plus drain on every deploy" in decision 35.
 DBOS records a transaction's result "atomically in the same database transaction", so a
 retry never applies the write twice. Use `SQLAlchemyDatasource` (created **before**
 `DBOS.launch()`) and `@ds.transaction()` for every step that writes Beacon's tables:
-`save_batch_step`, `record_outcome_step`, `record_filing_failed_step`, `apply_auto_step`,
+`save_batch_step`, `record_outcome_step`, `record_hook_failed_step`, `apply_auto_step`,
 `hold_changes_step`, `apply_held_change`. Outside calls (Graph, Foundry, ServiceNow) stay
 `@DBOS.step`. The datasource adds a small `datasource_outputs` table in Beacon's database.
 
@@ -571,8 +592,8 @@ the way a message arrives differ.
 
 | Channel id | Kind | How mail arrives | Thread key | How status is shown |
 |---|---|---|---|---|
-| `outlook-support` | `graph-mail` | Polled every 30 s (Graph delta) | Outlook `conversationId` | Categories, then move to a dated folder |
-| `gmail-partners` | `gmail` | Polled every 60 s (Gmail history) | Gmail `threadId` | Labels, then archive with a dated label |
+| `outlook-support` | `graph-mail` | Pulled every 30 s (Graph delta) | Outlook `conversationId` | Categories, then move to a dated folder |
+| `gmail-partners` | `gmail` | Pulled every 60 s (Gmail history) | Gmail `threadId` | Labels, then archive with a dated label |
 | `monitoring-alerts` | `http-api` | Pushed: the monitoring tool POSTs JSON to Beacon | The alert's `incident_key` | Nowhere to show it; the POST reply says "accepted" |
 
 ### 9.1 The interface (`beacon/channels/base.py`)
@@ -597,25 +618,54 @@ class Channel:                                   # every channel
     kind: str
     def check(self) -> None: ...                 # connection and permissions; raise if not OK
     def normalize(self, raw: RawMessage) -> Message | Noise: ...   # no network calls
-    def update_status(self, raw, status, outcome=None) -> None:     # default: nothing to show
-        pass
 
-class PolledChannel(Channel):                    # Beacon goes and gets the mail
-    poll_schedule: str                           # cron with seconds, from YAML
+    # Hooks: Beacon tells the channel what happened. Override only the ones you need.
+    def on_start(self, raw: RawMessage) -> None: pass                  # work has begun
+    def on_success(self, raw: RawMessage, outcome: dict) -> None: pass # ticket created
+    def on_noise(self, raw: RawMessage, outcome: dict) -> None: pass   # dropped as noise
+    def on_failure(self, raw: RawMessage, outcome: dict) -> None: pass # gave up after retries
+
+class PulledChannel(Channel):                    # Beacon goes and gets the messages
+    pull_schedule: str                           # cron with seconds, from YAML
     def start_cursor(self, since: datetime) -> str: ...
     def fetch(self, cursor: str) -> Batch: ...   # all new since cursor, or raise; never partial
                                                  # raises CursorExpired if the cursor is too old
 
-class PushedChannel(Channel):                    # another system sends the mail to Beacon
+class PushedChannel(Channel):                    # another system sends messages to Beacon
     route: str                                   # "/inbox/monitoring-alerts"
     def authenticate(self, headers: dict, body: bytes) -> str: ...   # caller name, or raise
     def parse(self, body: bytes, caller: str) -> list[RawMessage]: ...
 ```
 
-### 9.2 Channel 1: Outlook, polled (`beacon/channels/outlook.py`)
+**Naming rule (replaces the verbs-only rule in decision 34, 2026-12-18):**
+* **Verbs** for what Beacon asks the channel to do and uses the answer of: `check`, `fetch`,
+  `start_cursor`, `normalize`, `authenticate`, `parse`.
+* **`on_` hooks** for what Beacon tells the channel has happened: `on_start`, `on_success`,
+  `on_noise`, `on_failure`. They return nothing, and the default does nothing, so a channel
+  overrides only the ones it needs. Outlook's success label lives only in `on_success`.
+* **Pulled / Pushed** name who starts the transfer: Beacon pulls from Outlook and Gmail; the
+  monitoring tool pushes to Beacon.
+
+**Which hook runs:** `on_start` always runs first. Then exactly one of the end hooks:
+
+| Outcome | Hook | Example |
+|---|---|---|
+| Ticket created | `on_success(raw, outcome)` | `outcome = {"kind": "ticket", "number": "INC0012345", "ticket_type": "incident"}` |
+| Dropped as noise | `on_noise(raw, outcome)` | `outcome = {"kind": "noise", "reason": "out-of-office"}` |
+| Gave up after retries | `on_failure(raw, outcome)` | `outcome = {"kind": "error", "reason": "ServiceNow 503 after 5 attempts"}` |
+
+**No `on_retry`:** DBOS retries a step inside the step itself and gives the workflow no call
+between attempts, so there is nowhere clean to call it. A message being retried keeps its
+`on_start` mark ("Beacon: Processing") until an end hook runs. If a "Retrying" tag is needed
+later, the step's `should_retry` check could call it, but that is a work-around.
+
+**No `on_finish`:** exactly one end hook always runs, so code for "every outcome" goes in all
+three, or in a small private helper they share.
+
+### 9.2 Channel 1: Outlook, pulled (`beacon/channels/outlook.py`)
 
 ```python
-class OutlookChannel(PolledChannel):
+class OutlookChannel(PulledChannel):
     kind = "graph-mail"
 
     def check(self):
@@ -647,22 +697,29 @@ class OutlookChannel(PolledChannel):
                        conversation_key=raw.thread_key,
                        has_external_party=self._any_external(mail))
 
-    def update_status(self, raw, status, outcome=None):
-        if status == "processing":
-            self._set_categories(raw.external_id, ["Beacon: Processing"])
-            return
-        self._set_categories(raw.external_id, self._tags_for(outcome))  # "Beacon: INC0012345"
-        folder = self._folder_for(outcome, raw.received_at)  # "Incidents/2026/12-December"
-        if folder:                                            # None -> stay in the Inbox
-            self._move(raw.external_id, folder)
+    # ── hooks ──
+    def on_start(self, raw):
+        self._set_categories(raw.external_id, ["Beacon: Processing"])
+
+    def on_success(self, raw, outcome):                       # only here: ticket label + file
+        self._set_categories(raw.external_id, [f"Beacon: {outcome['number']}"])
+        folder = self._dated_folder(self.folders[outcome["ticket_type"]], raw.received_at)
+        self._move(raw.external_id, folder)                   # "Incidents/2026/12-December"
+
+    def on_noise(self, raw, outcome):
+        self._set_categories(raw.external_id, ["Beacon: Noise"])
+        self._move(raw.external_id, self._dated_folder("Noise", raw.received_at))
+
+    def on_failure(self, raw, outcome):                       # stays in the Inbox for a person
+        self._set_categories(raw.external_id, ["Beacon: Error"])
 ```
 
-### 9.3 Channel 2: Gmail, polled (`beacon/channels/gmail.py`)
+### 9.3 Channel 2: Gmail, pulled (`beacon/channels/gmail.py`)
 
 Same verbs, different service. Gmail has no folders or categories, only labels.
 
 ```python
-class GmailChannel(PolledChannel):
+class GmailChannel(PulledChannel):
     kind = "gmail"
 
     def check(self):
@@ -695,14 +752,20 @@ class GmailChannel(PolledChannel):
                        conversation_key=raw.thread_key,
                        has_external_party=self._any_external(headers))
 
-    def update_status(self, raw, status, outcome=None):
-        if status == "processing":
-            self._labels(raw.external_id, add=["Beacon/Processing"])
-            return
-        label = self._label_for(outcome, raw.received_at)    # "Beacon/Incidents/2026/12-December"
+    # ── hooks ──
+    def on_start(self, raw):
+        self._labels(raw.external_id, add=["Beacon/Processing"])
+
+    def on_success(self, raw, outcome):                       # label with ticket, then archive
+        dated = self._dated_label(outcome["ticket_type"], raw.received_at)
         self._labels(raw.external_id,
-                     add=[label, f"Beacon/{outcome.get('number', outcome['kind'])}"],
-                     remove=["Beacon/Processing"] + (["INBOX"] if self._archive(outcome) else []))
+                     add=[f"Beacon/{outcome['number']}", dated],  # "Beacon/Incidents/2026/12-December"
+                     remove=["Beacon/Processing", "INBOX"])
+
+    # on_noise not overridden: noise stays as it is in Gmail.
+
+    def on_failure(self, raw, outcome):
+        self._labels(raw.external_id, add=["Beacon/Error"], remove=["Beacon/Processing"])
 ```
 
 ### 9.4 Channel 3: monitoring alerts, pushed (`beacon/channels/alerts_api.py`)
@@ -741,7 +804,7 @@ class AlertsApiChannel(PushedChannel):
                        has_external_party=False,
                        hints={"service": a["app"]})          # helps service matching
 
-    # update_status not overridden: there is nowhere to show progress.
+    # No hooks overridden: there is nowhere to show progress.
 ```
 
 ### 9.5 How each one reaches the workflow
@@ -749,7 +812,7 @@ class AlertsApiChannel(PushedChannel):
 All three end in the same call: save the raw message once, then queue `process_message` with
 workflow ID `msg:<raw_id>` and the thread key as partition key.
 
-**Channels 1 and 2 (polled):** one generic workflow, `poll_channel`, works for both. It only
+**Channels 1 and 2 (pulled):** one generic workflow, `pull_channel`, works for both. It only
 calls `fetch`, so it doesn't know whether it's talking to Outlook or Gmail.
 
 ```python
@@ -771,7 +834,7 @@ def save_batch_step(channel_id: str, batch: dict) -> list[dict]:
     return new                                        # [{"raw_id": 41, "thread_key": "AAQk..."}]
 
 @DBOS.workflow()
-def poll_channel(scheduled_at: datetime, channel_id: str):
+def pull_channel(scheduled_at: datetime, channel_id: str):
     cursor = load_cursor_step(channel_id)
     batch = fetch_step(channel_id, cursor)
     for m in save_batch_step(channel_id, batch):
@@ -787,9 +850,9 @@ def enqueue_message(raw_id: int, thread_key: str | None):
 # beacon/workflows/queues.py
 def register_schedules(settings):
     for ch in CHANNELS.values():
-        if isinstance(ch, PolledChannel):
-            DBOS.create_schedule(schedule_name=f"poll:{ch.id}", workflow_fn=poll_channel,
-                                 schedule=ch.poll_schedule,   # "*/30 * * * * *" / "0 * * * * *"
+        if isinstance(ch, PulledChannel):
+            DBOS.create_schedule(schedule_name=f"pull:{ch.id}", workflow_fn=pull_channel,
+                                 schedule=ch.pull_schedule,   # "*/30 * * * * *" / "0 * * * * *"
                                  context=ch.id)
 ```
 
@@ -834,13 +897,15 @@ it:
 
 | Step | Outlook | Gmail | Monitoring alert |
 |---|---|---|---|
-| Arrives | `poll:outlook-support` fires every 30 s | `poll:gmail-partners` fires every 60 s | POST to `/inbox/monitoring-alerts` |
+| Arrives | `pull:outlook-support` fires every 30 s | `pull:gmail-partners` fires every 60 s | POST to `/inbox/monitoring-alerts` |
 | Saved | `save_batch_step` (with cursor) | `save_batch_step` (with cursor) | `insert_raw_or_get` in `beacon-web` |
 | Queued | `msg:<raw_id>`, partition `conversationId` | `msg:<raw_id>`, partition `threadId` | `msg:<raw_id>`, partition `incident_key` |
-| `mark_processing_step` | Category "Beacon: Processing" | Label "Beacon/Processing" | Nothing (default) |
+| `on_start` | Category "Beacon: Processing" | Label "Beacon/Processing" | Nothing (default) |
 | `normalize_step` | Noise rules, HTML to text | Header check, MIME to text | Severity check, `hints.service` |
 | Match, AI, ticket | Same code | Same code | Same code (uses the `app` hint) |
-| `finish_at_source_step` | Category + move to `Incidents/2026/12-December` | Labels + archive | Nothing (default) |
+| `on_success` | Category "Beacon: INC…" + move to `Incidents/2026/12-December` | Labels + archive | Nothing (default) |
+| `on_noise` | Category "Beacon: Noise" + move to `Noise/2026/12-December` | Nothing (not overridden) | Nothing (default) |
+| `on_failure` | Category "Beacon: Error", stays in Inbox | Label "Beacon/Error" | Nothing (default) |
 
 `register_channels` in the registry adds two lines to `CHANNEL_KINDS`:
 `"gmail": GmailChannel` and `"http-api": AlertsApiChannel`. Nothing in `workflows/` changes
