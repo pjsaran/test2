@@ -129,30 +129,107 @@ This replaces the thread lock we designed (`claim_thread`) completely.
 
 ### 3.3 Processing a message: one workflow, filing is the last step
 
+The workflow itself has no step decorator. **It calls functions that do.** Each
+`..._step` function is defined separately in the same file with `@DBOS.step()` (outside calls)
+or `@ds.transaction()` (writes to Beacon's tables). The decorator goes on the function's
+definition, not on the line that calls it. Calling a decorated function from inside a workflow
+is what makes it a checkpointed step: DBOS saves its result, and on a resume it returns the
+saved result instead of running it again.
+
+The workflow's own code (the `if`, the `try`, building the outcome) is not a step. It runs
+again on every resume, which is why it must make no outside calls and read no clock: it has to
+reach the same steps in the same order every time.
+
+`beacon/workflows/message.py`:
+
 ```python
-@DBOS.workflow()
+from dbos import DBOS
+from beacon.db.datasource import ds              # SQLAlchemyDatasource, created before launch
+from beacon.channels.registry import CHANNELS
+from beacon.db import repo
+from beacon.services.matching import match_service
+from beacon.triage.ai import ai_triage
+from beacon.tickets import servicenow
+
+# ---------- steps: each one is checkpointed when called from the workflow ----------
+
+@DBOS.step()                                     # no retries: failure is logged, not fatal
+def mark_processing_step(raw_id: int) -> None:
+    raw = repo.load_raw(raw_id)
+    try:
+        CHANNELS[raw.channel_id].update_status(raw, "processing")
+    except Exception:
+        DBOS.logger.warning("could not tag %s as processing", raw_id)
+
+@DBOS.step()                                     # no network call, but saved so a resume
+def normalize_step(raw_id: int) -> dict:         #   reuses the same result
+    raw = repo.load_raw(raw_id)
+    return CHANNELS[raw.channel_id].normalize(raw).to_dict()   # Message or Noise as a dict
+
+@DBOS.step()
+def match_service_step(msg: dict) -> dict | None:
+    service = match_service(Message.from_dict(msg))
+    return service.to_dict() if service else None   # None -> default triage group
+
+@DBOS.step(retries_allowed=True, max_attempts=4, interval_seconds=5, backoff_rate=2)
+def ai_triage_step(msg: dict, service: dict | None) -> dict:
+    return ai_triage(Message.from_dict(msg), service).to_dict()  # kind, title, summary
+
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
+def create_ticket_step(raw_id: int, msg: dict, service: dict | None, triage: dict) -> dict:
+    existing = servicenow.find_ticket_by_message_id(raw_id)   # guards against doubles
+    if existing:
+        return existing
+    return servicenow.create_ticket(raw_id, msg, service, triage)   # {"number": "INC..."}
+
+@ds.transaction()                                # write saved exactly once
+def record_outcome_step(raw_id: int, outcome: dict) -> None:
+    repo.save_outcome(ds.sql_session, raw_id, outcome)
+
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)
+def finish_at_source_step(raw_id: int, outcome: dict) -> None:
+    raw = repo.load_raw(raw_id)
+    CHANNELS[raw.channel_id].update_status(raw, "finished", outcome)
+
+@ds.transaction()
+def record_filing_failed_step(raw_id: int) -> None:
+    repo.mark_filing_failed(ds.sql_session, raw_id)
+
+# ---------- the workflow: plain Python that calls the steps in order ----------
+
+@DBOS.workflow(max_recovery_attempts=5)
 def process_message(raw_id: int):
     try:
-        mark_processing_step(raw_id)            # Outlook tag; failure is logged, not fatal
-        msg = normalize_step(raw_id)            # Message or Noise
-        if isinstance(msg, Noise):
-            outcome = Outcome.noise(msg.reason)
+        mark_processing_step(raw_id)
+        msg = normalize_step(raw_id)
+        if msg["type"] == "noise":
+            outcome = {"kind": "noise", "reason": msg["reason"]}
         else:
-            service = match_service_step(msg)   # DB read; no AI
+            service = match_service_step(msg)
             triage  = ai_triage_step(msg, service)
             ticket  = create_ticket_step(raw_id, msg, service, triage)
-                                                # looks up the message ID in ServiceNow first
-            outcome = Outcome.ticket(ticket.number)
+            outcome = {"kind": "ticket", "number": ticket["number"]}
     except Exception as e:
-        outcome = Outcome.error(str(e))         # ticket steps ran out of retries
+        outcome = {"kind": "error", "reason": str(e)}   # a step ran out of retries
     record_outcome_step(raw_id, outcome)
     try:
-        finish_at_source_step(raw_id, outcome)  # tag, then move to a dated folder or stay
+        finish_at_source_step(raw_id, outcome)
     except Exception:
-        record_filing_failed_step(raw_id)       # shown on the admin screen
-    if outcome.is_error:
-        raise RuntimeError(outcome.reason)      # so the run shows as ERROR in DBOS
+        record_filing_failed_step(raw_id)
+    if outcome["kind"] == "error":
+        raise RuntimeError(outcome["reason"])           # so the run shows as ERROR in DBOS
 ```
+
+**Why the steps take `raw_id` and return dicts:** DBOS saves every step's inputs and result
+in Postgres, so they must be plain data. A step can't receive the channel object or a database
+connection; it looks them up from the ID. Returning dicts also keeps the saved results readable
+with portable JSON (section 8.4).
+
+**What a resume looks like:** if the worker crashes during `create_ticket_step`, then on restart
+DBOS runs `process_message(raw_id)` again from the top. `mark_processing_step`,
+`normalize_step`, `match_service_step` and `ai_triage_step` return their saved results
+instantly, with no Outlook or Foundry call. `create_ticket_step` runs again; its ServiceNow
+lookup finds the ticket if the first attempt had created it.
 
 Each step has its own retry settings, so Outlook retries never use up the ticket's retries.
 `finish_at_source_step` gets a short budget: about 5 attempts over 15 minutes. If it still
