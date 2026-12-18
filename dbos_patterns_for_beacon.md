@@ -34,14 +34,14 @@ Two processes on the one EC2 instance, each its own systemd service:
 schedules can only fire in one place. The cost is a second systemd unit. One process with
 `DBOS(fastapi=app)` also works and is simpler; the split is a preference, not a requirement.
 
-Three queues, one per kind of work, and two schedules. Each email is **one workflow on one
+Two queues and two schedules. Each email is **one workflow on one
 queue**, with its steps inside it:
 
 ```
  every 30 s (per channel)            nightly, off by default
         │                                     │
         ▼                                     ▼
- [queue: poll]                         [queue: sync]
+ [schedule only, no queue]             [queue: sync]
  poll_channel(channel_id)              sync_services()
    one at a time per channel             one at a time, duplicates refused
         │ enqueues one workflow per new message
@@ -53,21 +53,18 @@ queue**, with its steps inside it:
           → create ticket → record outcome → tag + move in Outlook
 ```
 
-The `poll` and `sync` queues are not extra stages for an email. They exist for two DBOS
-features that only work on queues: "one at a time" for the poll, and "refuse duplicates" for
-the sync.
+The `sync` queue is not an extra stage for an email. It exists because "refuse duplicates"
+(`deduplication_id`) only works on a queue. Polling needs no queue of its own (section 3.1).
 
 ## 3. Each pattern, and where it goes in Beacon
 
-### 3.1 Polling the inbox: a schedule that feeds a queue
+### 3.1 Polling the inbox: a plain schedule
 
 DBOS schedules take a cron string with **seconds** (6 fields), so a 30-second poll is
-`"*/30 * * * * *"`. The schedule can put each run on a queue (`queue_name`,
-`queue_partition_key`).
+`"*/30 * * * * *"`. DBOS gives each run an ID made of the schedule name and the time slot, so
+each slot runs once.
 
 ```python
-DBOS.register_queue("poll", partition_concurrency=1)   # one poll per channel at a time
-
 for ch in CHANNELS.values():
     if isinstance(ch, PolledChannel):
         DBOS.create_schedule(
@@ -75,8 +72,6 @@ for ch in CHANNELS.values():
             workflow_fn=poll_channel,
             schedule="*/30 * * * * *",
             context=ch.id,                 # passed to the workflow
-            queue_name="poll",
-            queue_partition_key=ch.id,
         )
 
 @DBOS.workflow()
@@ -92,8 +87,17 @@ def poll_channel(scheduled_at: datetime, channel_id: str):
                 DBOS.enqueue_workflow("messages", process_message, raw_id)
 ```
 
-* **Why a queue for polls:** if one poll takes longer than 30 s, the next one waits instead of
-  reading the same mail at the same time.
+* **Why no queue for polls** (changed 2026-12-18): the docs say scheduled runs go on DBOS's
+  internal queue, which has no stated concurrency limit. So if a poll takes longer than 30 s,
+  the next one can start while it's still running. That is harmless here:
+  * both polls may fetch the same mail, but the insert skips rows that already exist, so only
+    the first poll gets the new IDs back and enqueues them;
+  * the enqueue uses workflow ID `msg:<raw_id>`, a second guard against doubles;
+  * the slower poll may save an older cursor, which only means the next poll fetches a few
+    emails again, and they are skipped the same way.
+
+  The cost is a few wasted Graph calls in the rare case a poll runs long. If that ever
+  matters, the docs' answer is `queue_name` pointing at a queue with `global_concurrency=1`.
 * **Why save mail and cursor in one transaction:** a crash can't move the cursor past mail that
   was never saved.
 * **The workflow ID `msg:<raw_id>` makes the enqueue safe to repeat.** If the poll crashes
@@ -218,7 +222,8 @@ Decide this at the start of that phase, not now.
 * **Status shown on screens.** Read from Beacon's own `messages` / `outcomes` tables, not
   from DBOS events or DBOS's internal tables, which can change between versions. Use
   `list_workflows` / `list_workflow_steps` only for an admin "stuck or failed runs" page.
-* **Stop switch and sync switch.** DBOS has no pause; workflows check Beacon's switch at the
+* **Stop switch and sync switch.** DBOS can pause a schedule (`DBOS.pause_schedule`), so the
+  stop switch can pause the poll schedules. Queues have no pause, so workflows still check Beacon's switch at the
   start and stop cleanly.
 * **Timeouts on every outside call.** Step `timeout_seconds` only works for async steps, so
   set timeouts on the HTTP clients (Graph, Foundry, ServiceNow) themselves.
@@ -238,7 +243,7 @@ Decide this at the start of that phase, not now.
 
 1. The 30 s schedule on Postgres: table growth per day, and that DBOS's cleanup keeps it in
    check.
-2. A schedule on a queue with a partition key: that a slow poll makes the next one wait.
+2. Two overlapping polls (force a 40 s fetch): no duplicate messages or tickets.
 3. Whether a schedule's run IDs are fixed per time slot (so a restart can't double a poll).
 4. Two processes (`beacon-web` enqueueing through `DBOSClient`, `beacon-worker` running).
 5. The JSON serializer with Beacon's step results.
@@ -315,7 +320,7 @@ send and list runs.
 
 | Function | Does |
 |---|---|
-| `register_queues()` | Registers `poll` (`partition_concurrency=1`), `messages` (`worker_concurrency=4, partition_concurrency=1`), `sync` (`worker_concurrency=1`). |
+| `register_queues()` | Registers `messages` (`worker_concurrency=4, partition_concurrency=1`), `sync` (`worker_concurrency=1`). |
 | `register_schedules(settings)` | One `poll:<channel_id>` schedule per polled channel, every 30 s. A `service-sync` schedule only if `services.yaml` turns it on. |
 
 ### 7.3 Channel flow
@@ -340,7 +345,7 @@ moves in `update_status`.
 
 | Function | Decorator | Does |
 |---|---|---|
-| `poll_channel(scheduled_at, channel_id)` | `@DBOS.workflow()` | Runs every 30 s per channel, on the `poll` queue. |
+| `poll_channel(scheduled_at, channel_id)` | `@DBOS.workflow()` | Runs every 30 s per channel, from its schedule. No queue. |
 | `load_cursor_step(channel_id)` | `@DBOS.step()` | Reads `channel_cursors`. |
 | `fetch_step(channel_id, cursor)` | `@DBOS.step(retries_allowed=True, max_attempts=3)` | Calls `CHANNELS[channel_id].fetch(cursor)`. |
 | `save_batch_step(channel_id, batch, new_cursor)` | `@DBOS.step()` | One transaction: insert new raw rows (skip existing `external_id`), save cursor. Returns new `(raw_id, thread_key)` pairs. |
