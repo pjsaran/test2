@@ -11,7 +11,7 @@
 
 | # | Decision |
 |---|---|
-| 1 | **One workflow per kind of job, chosen per channel in YAML** (`pipeline:`). Email channels use `process_new_ticket`; a ServiceNow intake channel uses `process_existing_ticket`. Steps are shared. |
+| 1 | **Each channel names its own workflow in YAML** (`workflow:`). Two Outlook mailboxes can run different workflows, for example one for people and one for automated mail. Workflows are short; the steps they call are shared. |
 | 2 | **Two queues per channel:** `pull:<channel>` for fetching (pulled channels only) and `messages:<channel>` for processing. One busy channel can't take another's slots. |
 | 3 | **One or more workers, set in YAML.** Each worker has a fixed, unique name and listens only to the queues of the channels assigned to it. Phase 1 runs one worker. |
 | 4 | **Channels are `PulledChannel` or `PushedChannel`.** Verbs for what Beacon asks of a channel; `on_start`, `on_success`, `on_noise`, `on_failure` hooks for what has happened. |
@@ -52,28 +52,36 @@
 ```yaml
 # config/channels.yaml
 channels:
-  - id: outlook-support
-    kind: graph-mail
-    pipeline: new_ticket
+  - id: outlook-support                  # mail from people
+    kind: graph-mail                     # the class that talks to the source
+    workflow: process_support_email      # the workflow that handles each message
     pull_schedule: "*/30 * * * * *"     # every 30 s (seconds field first)
     concurrency: 3                       # messages processed at once for this channel
     mailbox: support@corp.com
     # ... noise rules, tags, folders
 
+  - id: outlook-automated                # later; mail from monitoring and batch jobs
+    kind: graph-mail                     # same class as outlook-support ...
+    workflow: process_automated_email    # ... different workflow
+    pull_schedule: "0 * * * * *"
+    concurrency: 2
+    mailbox: alerts@corp.com
+    subject_pattern: '^\[(?P<severity>\w+)\] (?P<app>[^:]+): (?P<text>.*)$'
+
   - id: gmail-partners                   # later
     kind: gmail
-    pipeline: new_ticket
+    workflow: process_partner_email
     pull_schedule: "0 * * * * *"         # every 60 s
     concurrency: 2
 
   - id: monitoring-alerts                # later; pushed, so no pull_schedule
     kind: http-api
-    pipeline: new_ticket
+    workflow: process_monitoring_alert
     concurrency: 2
 
   - id: snow-intake                      # later; needs its own decision (Phase 1 never
     kind: servicenow-table               #   edits tickets after creating them)
-    pipeline: existing_ticket
+    workflow: process_snow_intake
     pull_schedule: "0 */2 * * * *"
     concurrency: 1
     table: incident
@@ -82,7 +90,7 @@ channels:
 # config/workers.yaml
 workers:
   - name: beacon-worker-1
-    channels: [outlook-support, gmail-partners]
+    channels: [outlook-support, outlook-automated, gmail-partners]
     sync: true          # runs the service sync queue
     upkeep: true        # runs cleanup and orphan checks
   - name: beacon-worker-2                # later
@@ -94,7 +102,7 @@ workers:
 * exactly one worker has `sync: true` and exactly one has `upkeep: true`;
 * the worker's own name (from its systemd unit, `BEACON_WORKER=beacon-worker-1`) is in the
   list;
-* every channel's `pipeline` is a known workflow.
+* every channel's `workflow` is a registered workflow (section 8).
 
 ## 4. How work gets picked up
 
@@ -106,12 +114,12 @@ is queued, and written into a row.
 ```python
 with SetWorkflowID("msg:41"):
     with SetEnqueueOptions(queue_partition_key="outlook-support:AAQk..."):
-        DBOS.enqueue_workflow("messages:outlook-support", process_new_ticket, 41)
+        DBOS.enqueue_workflow("messages:outlook-support", process_support_email, 41)
 ```
 
 | workflow_uuid | name | queue_name | queue_partition_key | status | inputs |
 |---|---|---|---|---|---|
-| `msg:41` | `process_new_ticket` | `messages:outlook-support` | `outlook-support:AAQk...` | `ENQUEUED` | `[41]` |
+| `msg:41` | `process_support_email` | `messages:outlook-support` | `outlook-support:AAQk...` | `ENQUEUED` | `[41]` |
 
 **2. Each worker checks the queues it listens to,** about once a second per queue. If the queue
 has a free slot (its `concurrency`), it picks the oldest waiting rows, skipping any whose
@@ -119,8 +127,8 @@ partition key (the email thread) already has a run going. It marks them `PENDING
 own name.
 
 **3. The worker finds the function by name.** Every `@DBOS.workflow()` function is registered
-under its name when its module is imported. The worker reads `name = "process_new_ticket"`,
-finds the function, loads the inputs `[41]`, and runs `process_new_ticket(41)` on its own
+under its name when its module is imported. The worker reads `name = "process_support_email"`,
+finds the function, loads the inputs `[41]`, and runs `process_support_email(41)` on its own
 thread. When it ends, the row becomes `SUCCESS` or `ERROR` and the slot is free.
 
 **What follows from this:**
@@ -163,7 +171,7 @@ def queues_for(worker) -> list[str]:                  # passed to DBOS.listen_qu
 | Queue | Runs | Limits | Why it exists |
 |---|---|---|---|
 | `pull:<channel>` | `pull_channel` | 1 at a time | Lets a schedule's runs go to the worker that owns the channel, and stops two pulls of one channel overlapping. |
-| `messages:<channel>` | the channel's pipeline workflow | `concurrency` from YAML; 1 per thread | One channel's backlog can't take another's slots. |
+| `messages:<channel>` | the channel's workflow | `concurrency` from YAML; 1 per thread | One channel's backlog can't take another's slots. |
 | `sync` | `sync_services`, `apply_held_change` | 1 at a time; duplicates refused | `deduplication_id` only works on a queue. |
 | `upkeep` | `prune_runs`, `requeue_orphans` | 1 at a time | Housekeeping runs on one worker only. |
 
@@ -202,7 +210,7 @@ class Batch:
 class Channel:
     id: str
     kind: str
-    pipeline: str             # "new_ticket" | "existing_ticket"
+    workflow: str             # name of the workflow for this channel, from YAML
     concurrency: int
 
     # Verbs: Beacon asks, and uses the answer.
@@ -437,7 +445,7 @@ unless the channel needs a new kind of job.
 
 ## 7. Getting messages in
 
-Every channel ends the same way: save the raw message once, then queue its pipeline workflow
+Every channel ends the same way: save the raw message once, then queue the channel's own workflow
 on `messages:<channel>` with workflow ID `msg:<raw_id>`.
 
 ```python
@@ -446,7 +454,7 @@ def queue_message(channel_id: str, raw_id: int, thread_key: str | None):
     ch = CHANNELS[channel_id]
     with SetWorkflowID(f"msg:{raw_id}"):
         with SetEnqueueOptions(queue_partition_key=partition_key(channel_id, raw_id, thread_key)):
-            DBOS.enqueue_workflow(f"messages:{channel_id}", PIPELINES[ch.pipeline], raw_id)
+            DBOS.enqueue_workflow(f"messages:{channel_id}", WORKFLOWS[ch.workflow], raw_id)
 
 def partition_key(channel_id, raw_id, thread_key):
     return f"{channel_id}:{thread_key}" if thread_key else f"{channel_id}:msg:{raw_id}"
@@ -527,7 +535,7 @@ async def receive(channel_id: str, request: Request):
         with db.begin() as tx:
             raw_id, is_new = repo.insert_raw_or_get(tx, raw)
         client.enqueue({"queue_name": f"messages:{ch.id}",
-                        "workflow_name": PIPELINES[ch.pipeline].__name__,
+                        "workflow_name": ch.workflow,
                         "workflow_id": f"msg:{raw_id}",
                         "queue_partition_key": partition_key(ch.id, raw_id, raw.thread_key)},
                        raw_id)
@@ -541,13 +549,33 @@ saved but not queued. Covered by the sender's retry (finds the row, queues the s
 `requeue_orphans` every 5 minutes (queues any message older than 5 minutes with no run;
 queuing an existing ID does nothing).
 
-## 8. Pipelines: one workflow per kind of job
+## 8. Workflows: one per channel
+
+Each channel names its workflow in YAML. A workflow is a short function that calls shared
+steps in the order that channel needs, and may add steps only it uses. Two channels may name
+the same workflow if they really are handled the same way; nothing requires it.
 
 ```python
-# beacon/workflows/pipelines.py
-PIPELINES = {"new_ticket": process_new_ticket,
-             "existing_ticket": process_existing_ticket}
+# beacon/workflows/registry.py
+WORKFLOWS = {
+    "process_support_email":    process_support_email,     # outlook-support
+    "process_automated_email":  process_automated_email,   # outlook-automated
+    "process_partner_email":    process_partner_email,     # gmail-partners
+    "process_monitoring_alert": process_monitoring_alert,  # monitoring-alerts
+    "process_snow_intake":      process_snow_intake,       # snow-intake
+}
 ```
+
+* The key is the function's own name, which is also the name DBOS stores in each queued row.
+  Renaming a workflow strands rows still carrying the old name, so names are fixed before
+  go-live.
+* The start-up check refuses a channel whose `workflow` is not in `WORKFLOWS`.
+* Every workflow takes one argument, `raw_id`, so `queue_message` and the push endpoint can
+  queue any of them the same way.
+* **Kind and workflow are separate.** `kind` picks the class that talks to the source (fetch,
+  normalize, hooks). `workflow` picks what Beacon does with each message. `outlook-support`
+  and `outlook-automated` share `OutlookChannel` and its Graph code, with their own noise
+  rules, folders and workflow.
 
 ### 8.1 The steps (`beacon/workflows/steps.py`)
 
@@ -629,11 +657,13 @@ def finish(raw_id: int, outcome: dict):          # plain function, called from w
         raise RuntimeError(outcome["reason"])    # so the run shows as ERROR in DBOS
 ```
 
-### 8.2 `process_new_ticket` (email, Gmail, alerts)
+### 8.2 `process_support_email` (`workflows/support_email.py`)
+
+Mail written by people: AI reads it, decides incident or request, and writes the title.
 
 ```python
 @DBOS.workflow(max_recovery_attempts=5)
-def process_new_ticket(raw_id: int):
+def process_support_email(raw_id: int):
     on_start_step(raw_id)
     try:
         msg = normalize_step(raw_id)
@@ -650,11 +680,65 @@ def process_new_ticket(raw_id: int):
     finish(raw_id, outcome)
 ```
 
-### 8.3 `process_existing_ticket` (ServiceNow intake)
+### 8.3 `process_automated_email` (`workflows/automated_email.py`)
+
+Mail sent by machines in a fixed format. No AI: the subject is parsed with the channel's
+`subject_pattern`, the app name finds the service, and repeats of one open alert add a note
+instead of a new ticket.
+
+```python
+@DBOS.step()
+def parse_subject_step(raw_id: int, msg: dict) -> dict:
+    raw = repo.load_raw(raw_id)
+    return CHANNELS[raw.channel_id].parse_subject(msg["title"])  # {"severity", "app", "text"}
+
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
+def find_open_alert_ticket_step(parsed: dict) -> dict | None:
+    return servicenow.find_open_ticket(app=parsed["app"], text=parsed["text"])
+
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
+def add_repeat_note_step(raw_id: int, ticket: dict) -> dict:
+    return servicenow.add_work_note_once(ticket["sys_id"], key=f"msg:{raw_id}",
+                                         text="Alert repeated")      # safe to repeat
+
+@DBOS.workflow(max_recovery_attempts=5)
+def process_automated_email(raw_id: int):
+    on_start_step(raw_id)
+    try:
+        msg = normalize_step(raw_id)
+        if msg["type"] == "noise":
+            outcome = {"kind": "noise", "reason": msg["reason"]}
+        else:
+            parsed  = parse_subject_step(raw_id, msg)
+            open_t  = find_open_alert_ticket_step(parsed)
+            if open_t:
+                ticket = add_repeat_note_step(raw_id, open_t)
+            else:
+                service = match_service_step({**msg, "hints": {"service": parsed["app"]}})
+                triage  = {"kind": "incident", "short_description": msg["title"],
+                           "summary": parsed["text"]}           # fixed, no AI call
+                ticket  = create_ticket_step(raw_id, msg, service, triage)
+            outcome = {"kind": "ticket", "number": ticket["number"], "ticket_type": "incident"}
+    except Exception as e:
+        outcome = {"kind": "error", "reason": str(e)}
+    finish(raw_id, outcome)
+```
+
+`parse_subject` is a private helper on `OutlookChannel` that only this workflow calls; it reads
+`subject_pattern` from the channel's YAML. A channel-specific step like this calls into its own
+channel class in the same way the hooks do.
+
+### 8.4 `process_partner_email` and `process_monitoring_alert`
+
+Today both look like `process_support_email`: normalize, match, AI triage, create ticket. They
+are separate functions so each can change on its own later, for example partner mail getting a
+contract check, or alerts skipping AI like 8.3.
+
+### 8.5 `process_snow_intake` (`workflows/snow_intake.py`)
 
 ```python
 @DBOS.workflow(max_recovery_attempts=5)
-def process_existing_ticket(raw_id: int):
+def process_snow_intake(raw_id: int):
     on_start_step(raw_id)
     try:
         msg = normalize_step(raw_id)
@@ -666,18 +750,23 @@ def process_existing_ticket(raw_id: int):
     finish(raw_id, outcome)
 ```
 
-### 8.4 Rules for workflow code
+### 8.6 Rules for workflow code
 
 * **The workflow body is not a step.** The `if`, the `try` and building the outcome run again
   on every resume, so they must make no outside calls and read no clock. Anything else goes in
   a step.
 * **What a resume looks like:** if the worker crashes during `create_ticket_step`, the
-  restarted worker runs `process_new_ticket(41)` from the top. `on_start_step`,
+  restarted worker runs `process_support_email(41)` from the top. `on_start_step`,
   `normalize_step`, `match_service_step` and `ai_triage_step` return saved results with no
   Outlook or Foundry call. `create_ticket_step` runs again, and its ServiceNow lookup finds the
   ticket if the first attempt had created it.
 * **Changing a workflow's steps** while runs may be in progress needs `DBOS.patch` (section
-  11.2).
+  11.2). Because each channel has its own workflow, a patch to one never touches another
+  channel's runs.
+* **The cost of one workflow per channel:** the same order of steps is repeated in several
+  short functions. The work itself (the duplicate-ticket check, the hooks, `finish`) lives in
+  shared steps, so a fix there reaches every channel. A change to the order has to be made in
+  each workflow that needs it.
 
 ## 9. Service sync
 
@@ -860,7 +949,12 @@ beacon/
 │       ├── intake.py             # queue_message, partition_key
 │       ├── pull.py               # pull_channel
 │       ├── steps.py              # shared steps, hooks, finish()
-│       ├── pipelines.py          # process_new_ticket, process_existing_ticket, PIPELINES
+│       ├── registry.py           # WORKFLOWS: name -> function
+│       ├── support_email.py      # process_support_email
+│       ├── automated_email.py    # process_automated_email (later)
+│       ├── partner_email.py      # process_partner_email (later)
+│       ├── monitoring_alert.py   # process_monitoring_alert (later)
+│       ├── snow_intake.py        # process_snow_intake (later)
 │       ├── sync.py               # sync_services, apply_held_change
 │       └── upkeep.py             # prune_runs, requeue_orphans
 ```
