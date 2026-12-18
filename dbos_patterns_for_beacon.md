@@ -34,7 +34,8 @@ Two processes on the one EC2 instance, each its own systemd service:
 schedules can only fire in one place. The cost is a second systemd unit. One process with
 `DBOS(fastapi=app)` also works and is simpler; the split is a preference, not a requirement.
 
-Four queues and two schedules:
+Three queues, one per kind of work, and two schedules. Each email is **one workflow on one
+queue**, with its steps inside it:
 
 ```
  every 30 s (per channel)            nightly, off by default
@@ -48,12 +49,13 @@ Four queues and two schedules:
  [queue: messages]
  process_message(raw_id)
    one at a time per conversation, 4 at once overall
-        │ enqueues when the ticket is saved
-        ▼
- [queue: filing]
- file_message(raw_id)
-   tag + move in Outlook; retries for hours if Outlook is down
+   steps: mark processing → normalize → match service → AI triage
+          → create ticket → record outcome → tag + move in Outlook
 ```
+
+The `poll` and `sync` queues are not extra stages for an email. They exist for two DBOS
+features that only work on queues: "one at a time" for the poll, and "refuse duplicates" for
+the sync.
 
 ## 3. Each pattern, and where it goes in Beacon
 
@@ -121,54 +123,43 @@ DBOS.register_queue("messages", worker_concurrency=4, partition_concurrency=1)
 
 This replaces the thread lock we designed (`claim_thread`) completely.
 
-### 3.3 Processing a message: one workflow, ticket first, filing after
+### 3.3 Processing a message: one workflow, filing is the last step
 
 ```python
 @DBOS.workflow()
 def process_message(raw_id: int):
-    raw, ch = load_message_and_channel(raw_id)
-    status_step(ch, raw, "processing")          # Outlook tag; failure is logged, not fatal
-    msg = normalize_step(ch, raw)               # Message or Noise
-    if isinstance(msg, Noise):
-        record_outcome(raw_id, "noise", msg.reason)
-    else:
-        service = match_service_step(msg)       # DB read; no AI
-        triage  = ai_triage_step(msg, service)  # Foundry; retries; own timeout
-        ticket  = create_ticket_step(raw_id, msg, service, triage)
+    try:
+        mark_processing_step(raw_id)            # Outlook tag; failure is logged, not fatal
+        msg = normalize_step(raw_id)            # Message or Noise
+        if isinstance(msg, Noise):
+            outcome = Outcome.noise(msg.reason)
+        else:
+            service = match_service_step(msg)   # DB read; no AI
+            triage  = ai_triage_step(msg, service)
+            ticket  = create_ticket_step(raw_id, msg, service, triage)
                                                 # looks up the message ID in ServiceNow first
-        record_outcome(raw_id, "ticket", ticket.number)
-    with SetWorkflowID(f"file:{raw_id}"):
-        DBOS.enqueue_workflow("filing", file_message, raw_id)
+            outcome = Outcome.ticket(ticket.number)
+    except Exception as e:
+        outcome = Outcome.error(str(e))         # ticket steps ran out of retries
+    record_outcome_step(raw_id, outcome)
+    try:
+        finish_at_source_step(raw_id, outcome)  # tag, then move to a dated folder or stay
+    except Exception:
+        record_filing_failed_step(raw_id)       # shown on the admin screen
+    if outcome.is_error:
+        raise RuntimeError(outcome.reason)      # so the run shows as ERROR in DBOS
 ```
 
-```python
-DBOS.register_queue("filing", worker_concurrency=2)
+Each step has its own retry settings, so Outlook retries never use up the ticket's retries.
+`finish_at_source_step` gets a short budget: about 5 attempts over 15 minutes. If it still
+fails, it records "filing failed" for the admin screen and the workflow ends normally. The
+ticket already exists, so nothing is lost; the email just stays in the Inbox untagged until
+someone looks.
 
-@DBOS.workflow()
-def file_message(raw_id: int):
-    raw, ch = load_message_and_channel(raw_id)
-    outcome = load_outcome(raw_id)
-    finished_step(ch, raw, outcome)   # @DBOS.step(retries_allowed=True, max_attempts=20,
-                                      #   interval_seconds=60, backoff_rate=1.5,
-                                      #   max_interval_seconds=1800)
-```
-
-**Why file in a separate workflow** (dbos_comparison.md, gap 4.2): the `messages` queue holds
-the thread's slot until the workflow ends. If Outlook is down and filing is inside
-`process_message`, the next email in that thread waits for Outlook too. As a separate
-workflow:
-* the thread is free once the ticket is saved;
-* Outlook can be retried for hours without using up the ticket's retries;
-* the cost is one enqueue line and a second row per message.
-
-This is the earlier "process then finalize" split. It's cheap in DBOS because each part
-resumes from its own saved steps. Earlier you preferred one task per message; with DBOS I'd
-make this exception for the Outlook update only.
-
-**Failures:** if `process_message` runs out of retries, DBOS marks it `ERROR`. A small
-`on_failure` equivalent is needed: wrap the body in `try/except`, record the failure in
-Beacon's table, enqueue `file_message` with outcome "error" (tag "Beacon: Error", stay in the
-Inbox), then re-raise.
+**Why not a separate filing workflow** (dropped on 2026-12-18): it was meant to free the
+thread's slot during an Outlook outage. But Beacon reads mail through the same Graph API, so
+while Outlook is down no new email for that thread can arrive to wait on the slot. The split
+would add a queue and a second run per email for a case that barely happens.
 
 ### 3.4 Service sync: a schedule that is off by default, plus duplicate refusal
 
@@ -294,7 +285,7 @@ beacon/
 │   └── workflows/
 │       ├── queues.py            # register_queues(), register_schedules()
 │       ├── poll.py              # poll_channel
-│       ├── message.py           # process_message, file_message
+│       ├── message.py           # process_message
 │       └── sync.py              # sync_services, apply_held_change
 ```
 
@@ -324,7 +315,7 @@ send and list runs.
 
 | Function | Does |
 |---|---|
-| `register_queues()` | Registers `poll` (`partition_concurrency=1`), `messages` (`worker_concurrency=4, partition_concurrency=1`), `filing` (`worker_concurrency=2`), `sync` (`worker_concurrency=1`). |
+| `register_queues()` | Registers `poll` (`partition_concurrency=1`), `messages` (`worker_concurrency=4, partition_concurrency=1`), `sync` (`worker_concurrency=1`). |
 | `register_schedules(settings)` | One `poll:<channel_id>` schedule per polled channel, every 30 s. A `service-sync` schedule only if `services.yaml` turns it on. |
 
 ### 7.3 Channel flow
@@ -359,15 +350,15 @@ moves in `update_status`.
 
 | Function | Decorator | Does |
 |---|---|---|
-| `process_message(raw_id)` | `@DBOS.workflow()` | On `messages`. Checks the stop switch, then runs the steps below. On final failure records "error" and still enqueues filing. |
+| `process_message(raw_id)` | `@DBOS.workflow()` | On `messages`. Checks the stop switch, then runs the steps below in order. If a ticket step runs out of retries, the outcome is "error" and the last two steps still run. |
 | `mark_processing_step(raw_id)` | `@DBOS.step()` | `channel.update_status(raw, "processing")`. Logs and carries on if it fails. |
 | `normalize_step(raw_id)` | `@DBOS.step()` | `channel.normalize(raw)`. |
 | `match_service_step(msg)` | `@DBOS.step()` | `matching.match_service(msg)`; none means the default triage group. |
 | `ai_triage_step(msg, service)` | `@DBOS.step(retries_allowed=True, max_attempts=4, backoff_rate=2)` | `ai.ai_triage(...)` → kind, title, summary. |
 | `create_ticket_step(raw_id, msg, service, triage)` | `@DBOS.step(retries_allowed=True, max_attempts=5, backoff_rate=2)` | `find_ticket_by_message_id()` first; create only if none. |
 | `record_outcome_step(raw_id, outcome)` | `@DBOS.step()` | Writes `outcomes` (ticket number, noise reason or error). |
-| `file_message(raw_id)` | `@DBOS.workflow()` | On `filing`, ID `file:<raw_id>`. |
-| `finish_at_source_step(raw_id)` | `@DBOS.step(retries_allowed=True, max_attempts=20, interval_seconds=60, max_interval_seconds=1800)` | `channel.update_status(raw, "finished", outcome)`: tag, then move to a dated folder or stay in the Inbox. |
+| `record_filing_failed_step(raw_id)` | `@DBOS.step()` | Marks the message "filing failed" for the admin screen. |
+| `finish_at_source_step(raw_id, outcome)` | `@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)` | `channel.update_status(raw, "finished", outcome)`: tag, then move to a dated folder or stay in the Inbox. |
 
 ### 7.4 Service sync flow
 
