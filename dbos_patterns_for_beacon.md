@@ -2,7 +2,7 @@
 
 * **Author:** pjsaran
 * **Date:** 2026-12-18 (rewritten the same day to match the decisions below)
-* **Status:** Proposal. Builds on decision 35 (adopt DBOS) and decision 36 (channel hooks) in
+* **Status:** Proposal. Builds on decision 35 (adopt DBOS) and decision 38 (channels only talk to their system) in
   `concepts_brief.md`.
 * **Sources:** `docs.dbos.dev/llms.txt` and about 30 Python, production and explanation pages it
   links; the example apps; the installed `dbos` 3.8.0 package; the `dbos-trial/` project.
@@ -14,8 +14,8 @@
 | 1 | **Each channel names its own workflow in YAML** (`workflow:`). Two Outlook mailboxes can run different workflows, for example one for people and one for automated mail. Workflows are short; the steps they call are shared. |
 | 2 | **Two queues per channel:** `pull:<channel>` for fetching (pulled channels only) and `messages:<channel>` for processing. One busy channel can't take another's slots. |
 | 3 | **One or more workers, set in YAML.** Each worker has a fixed, unique name and listens only to the queues of the channels assigned to it. Phase 1 runs one worker. |
-| 4 | **Channels are `PulledChannel` or `PushedChannel`.** Verbs for what Beacon asks of a channel; `on_start`, `on_success`, `on_noise`, `on_failure` hooks for what has happened. |
-| 5 | **One workflow per message,** with the channel hooks as its first and last steps. No separate filing workflow. |
+| 4 | **A channel class only talks to its system.** `OutlookChannel` reads, searches, tags and moves mail; it holds no Beacon rules and no hooks. Pulled channels share `start_cursor` and `fetch`; pushed channels share `authenticate` and `parse`. |
+| 5 | **Everything else is in the channel's workflow,** one workflow run per message: noise rules, matching, AI, ticket, and the explicit start and end actions in the source system. |
 | 6 | **Free DBOS core only.** No Conductor, no Enterprise features. Beacon builds its own cleanup, metrics and admin page. |
 | 7 | **Pinned `application_version` plus `DBOS.patch`,** so ordinary deploys don't strand runs in progress. |
 
@@ -146,12 +146,12 @@ thread. When it ends, the row becomes `SUCCESS` or `ERROR` and the slot is free.
 
 ```python
 def register_queues(worker):
-    for ch in CHANNELS.values():                       # register all; listen only to own
-        DBOS.register_queue(f"messages:{ch.id}",
-                            worker_concurrency=ch.concurrency,
+    for c in CONFIG.values():                          # register all; listen only to own
+        DBOS.register_queue(f"messages:{c.id}",
+                            worker_concurrency=c.concurrency,
                             partition_concurrency=1)   # one message per thread at a time
-        if isinstance(ch, PulledChannel):
-            DBOS.register_queue(f"pull:{ch.id}", worker_concurrency=1)   # one pull at a time
+        if c.pull_schedule:
+            DBOS.register_queue(f"pull:{c.id}", worker_concurrency=1)   # one pull at a time
     DBOS.register_queue("sync", worker_concurrency=1)
     DBOS.register_queue("upkeep", worker_concurrency=1)
 
@@ -159,7 +159,7 @@ def queues_for(worker) -> list[str]:                  # passed to DBOS.listen_qu
     names = []
     for ch_id in worker.channels:
         names.append(f"messages:{ch_id}")
-        if isinstance(CHANNELS[ch_id], PulledChannel):
+        if CONFIG[ch_id].pull_schedule:
             names.append(f"pull:{ch_id}")
     if worker.sync:
         names.append("sync")
@@ -190,9 +190,66 @@ the total `concurrency` of a worker's channels, plus 3 for pulls, sync and upkee
 
 ## 6. Channels
 
-### 6.1 The interface (`beacon/channels/base.py`)
+### 6.1 What a channel is
+
+A **channel class** talks to one outside system and nothing else. `OutlookChannel` knows how
+to read, search, tag and move mail in Outlook. It does not know what Beacon does with a message:
+no noise rules, no service matching, no tickets, no "what happens on success". All of that is
+in the channel's workflow (section 8).
+
+A **channel entry** in `channels.yaml` is one configured account: `outlook-support` is an
+`OutlookChannel` bound to `support@corp.com`, plus that account's settings (workflow, queue
+size, noise rules, folders). Two Outlook mailboxes are two entries and two objects of the same
+class.
 
 ```python
+# beacon/channels/registry.py
+@dataclass
+class ChannelConfig:              # one YAML entry
+    id: str                       # "outlook-support"
+    kind: str                     # "graph-mail" -> OutlookChannel
+    workflow: str                 # "process_support_email"
+    concurrency: int
+    pull_schedule: str | None     # None for pushed channels
+    settings: dict                # mailbox, noise_rules, folders, ... (read by the workflow)
+
+CHANNEL_KINDS = {"graph-mail": OutlookChannel, "gmail": GmailChannel,
+                 "http-api": AlertsApiChannel, "servicenow-table": ServiceNowIntakeChannel}
+CONFIG:   dict[str, ChannelConfig] = {}     # channel id -> its settings
+CHANNELS: dict[str, object] = {}            # channel id -> its channel object
+
+def load_channels(settings):
+    for entry in settings["channels"]:
+        cfg = ChannelConfig.from_yaml(entry)
+        CONFIG[cfg.id] = cfg
+        CHANNELS[cfg.id] = CHANNEL_KINDS[cfg.kind](cfg.settings)   # connection details only
+```
+
+### 6.2 Rules for every channel method
+
+1. **Only talks to its system.** No Beacon rules, no Beacon database, no DBOS import. A channel
+   can be tested against a fake mailbox with no database.
+2. **Plain data in and out.** IDs, strings, dicts, lists. Methods are always called from inside
+   a step, and DBOS stores step inputs and results.
+3. **Raises when it didn't work.** DBOS knows a step failed only because it raised. A method
+   that catches an error and returns normally is saved as a success and never retried.
+4. **A timeout on every call** (for example `timeout=20`). A call that hangs never raises.
+5. **Safe to repeat where it changes something.** A retry runs the call again, and the first
+   attempt may have worked even though its reply was lost. `move` checks the current folder
+   first and does nothing if the message is already there.
+
+Example: the workflow's `outlook_move_step` calls `CHANNELS[...].move(...)`; Outlook returns
+`503`; `move` raises; DBOS waits and calls the step again; the move works and the step is
+saved as done. If the worker crashes mid-move, nothing was saved for that step, so it runs
+again after the restart.
+
+### 6.3 The one shared shape: pulled channels
+
+The pull workflow (section 7.1) is the same for every pulled channel, so pulled channels share
+two methods. Nothing else is shared; Outlook folders and Gmail labels stay different.
+
+```python
+# beacon/channels/base.py
 @dataclass
 class RawMessage:
     id: int | None            # Beacon's ID, set when saved
@@ -200,261 +257,78 @@ class RawMessage:
     external_id: str          # unique within the channel: Graph ID, Gmail ID, sys_id, caller's key
     thread_key: str | None    # known before queuing; used for the partition key
     received_at: datetime
-    payload: dict             # any shape; only the channel reads it
+    payload: dict             # whatever the system returned; read by the workflow
 
 @dataclass
 class Batch:
     messages: list[RawMessage]
     next_cursor: str
 
-class Channel:
-    id: str
-    kind: str
-    workflow: str             # name of the workflow for this channel, from YAML
-    concurrency: int
-
-    # Verbs: Beacon asks, and uses the answer.
-    def check(self) -> None: ...                                   # raise if not reachable
-    def normalize(self, raw: RawMessage) -> Message | Noise: ...   # no network calls
-
-    # Hooks: Beacon tells the channel what happened. Default: do nothing.
-    def on_start(self, raw: RawMessage) -> None: pass
-    def on_success(self, raw: RawMessage, outcome: dict) -> None: pass
-    def on_noise(self, raw: RawMessage, outcome: dict) -> None: pass
-    def on_failure(self, raw: RawMessage, outcome: dict) -> None: pass
-
-class PulledChannel(Channel):          # Beacon goes and gets the messages
-    pull_schedule: str
+class PulledChannel(Protocol):
     def start_cursor(self, since: datetime) -> str: ...
-    def fetch(self, cursor: str) -> Batch: ...    # complete or raise; never partial
-                                                  # raise CursorExpired if too old
+    def fetch(self, cursor: str) -> Batch: ...     # all new since cursor, or raise; never partial
+                                                   # raise CursorExpired if too old
 
-class PushedChannel(Channel):          # another system sends messages to Beacon
-    route: str                         # "/inbox/monitoring-alerts"
-    def authenticate(self, headers: dict, body: bytes) -> str: ...   # caller, or raise
+class PushedChannel(Protocol):
+    def authenticate(self, headers: dict, body: bytes) -> str: ...   # caller name, or raise
     def parse(self, body: bytes, caller: str) -> list[RawMessage]: ...
 ```
 
-### 6.2 Hooks: when each runs
+### 6.4 `OutlookChannel` (`beacon/channels/outlook.py`)
 
-`on_start` always runs first. Then exactly one end hook runs:
+```python
+class OutlookChannel:                                   # is a PulledChannel
+    def __init__(self, settings):
+        self.mailbox = settings["mailbox"]
+        self._graph = GraphClient(settings["tenant"], timeout=20)
 
-| Outcome | Hook | `outcome` |
+    # reading
+    def check(self) -> None: ...                                   # can we open the Inbox?
+    def start_cursor(self, since: datetime) -> str: ...            # delta link from a date
+    def fetch(self, cursor: str) -> Batch: ...                     # delta query, every page
+    def get_message(self, message_id: str) -> dict: ...            # headers + body
+    def search(self, query: str, folder: str = "Inbox") -> list[dict]: ...
+    def get_conversation(self, conversation_id: str) -> list[dict]: ...
+
+    # categories (Beacon's own tags; other people's tags are left alone)
+    def get_categories(self, message_id: str) -> list[str]: ...
+    def set_categories(self, message_id: str, add: list[str] = (), remove: list[str] = ()) -> None: ...
+
+    # folders
+    def get_folder(self, path: str) -> str | None: ...             # "Incidents/2026/12-December" -> id
+    def ensure_folder(self, path: str) -> str: ...                 # creates missing levels
+    def remove_folder(self, path: str) -> None: ...
+    def current_folder(self, message_id: str) -> str: ...
+    def move(self, message_id: str, path: str) -> None:            # no-op if already there
+        target = self.ensure_folder(path)
+        if self.current_folder(message_id) != target:
+            self._graph.post(f"/users/{self.mailbox}/messages/{message_id}/move",
+                             json={"destinationId": target}).raise_for_status()
+```
+
+### 6.5 Other channels (later)
+
+| Class | System | Methods |
 |---|---|---|
-| Ticket created or routed | `on_success` | `{"kind": "ticket", "number": "INC0012345", "ticket_type": "incident"}` |
-| Dropped as noise | `on_noise` | `{"kind": "noise", "reason": "out-of-office"}` |
-| Gave up after retries | `on_failure` | `{"kind": "error", "reason": "ServiceNow 503 after 5 attempts"}` |
+| `GmailChannel` | Gmail API | `check`, `start_cursor`, `fetch`, `get_message`, `search`, `get_labels`, `ensure_label`, `add_labels`, `remove_labels`, `archive` |
+| `AlertsApiChannel` | Monitoring tool posting to Beacon | `authenticate`, `parse` |
+| `ServiceNowIntakeChannel` | ServiceNow table | `check`, `start_cursor`, `fetch` (tickets in the intake group, skipping Beacon's own updates), `get_ticket`, `update_ticket`, `add_work_note` |
 
-* **No `on_retry`:** DBOS retries inside a step, with no call back to the workflow between
-  attempts. A message being retried keeps its `on_start` mark until an end hook runs.
-* **No `on_finish`:** exactly one end hook always runs.
-
-### 6.3 Rules every hook follows
-
-1. **Let errors raise.** DBOS knows a step failed only because it raised. A hook that catches
-   an error and only logs it is saved as a success and never retried. (`on_start` is the
-   one exception: the workflow ignores its failure on purpose.)
-2. **Put a timeout on every outside call** (for example `timeout=20`). A call that hangs never
-   raises, so DBOS would wait forever.
-3. **Make every action safe to repeat.** A retry runs the whole hook again. Setting the same tag
-   twice is harmless; for a move, check the current folder first and skip if it's already
-   there, because the first move may have worked even though its reply was lost.
-
-Example, step by step: Outlook's `on_success` sets the tag, then the move returns `503`.
-`raise_for_status()` raises; DBOS waits 30 s and calls the hook again; the tag is set again
-(harmless), the move works, the hook returns, and DBOS saves the step as done. If all attempts
-fail, the workflow records "hook failed" for the admin screen. If the worker crashes during the
-move, nothing was saved for that step, so it runs again after the restart.
-
-### 6.4 Outlook, pulled (`beacon/channels/outlook.py`)
-
-```python
-class OutlookChannel(PulledChannel):
-    kind = "graph-mail"
-
-    def check(self):
-        self._graph.get(f"/users/{self.mailbox}/mailFolders/inbox")
-
-    def start_cursor(self, since):
-        return self._graph.delta_link_from(since)
-
-    def fetch(self, cursor):
-        pages = self._graph.delta(cursor)                     # every page, or raise
-        msgs = [RawMessage(None, self.id, m["id"], m["conversationId"],
-                           parse_dt(m["receivedDateTime"]), m)
-                for m in pages.items if not m.get("@removed")]
-        return Batch(msgs, pages.delta_link)
-
-    def normalize(self, raw):
-        mail = raw.payload
-        for rule in self.noise_rules:
-            if rule.matches(mail):
-                return Noise(reason=rule.name)
-        text = html_to_text(mail["body"]["content"])
-        return Message(title=mail["subject"], text=strip_quotes_and_signature(text),
-                       original_text=text,
-                       reporter=mail["from"]["emailAddress"]["address"],
-                       conversation_key=raw.thread_key,
-                       has_external_party=self._any_external(mail))
-
-    def on_start(self, raw):
-        self._set_categories(raw.external_id, ["Beacon: Processing"])
-
-    def on_success(self, raw, outcome):                       # ticket tag + dated folder
-        self._set_categories(raw.external_id, [f"Beacon: {outcome['number']}"])
-        self._move_if_needed(raw.external_id,
-                             self._dated_folder(self.folders[outcome["ticket_type"]],
-                                                raw.received_at))   # "Incidents/2026/12-December"
-
-    def on_noise(self, raw, outcome):
-        self._set_categories(raw.external_id, ["Beacon: Noise"])
-        self._move_if_needed(raw.external_id, self._dated_folder("Noise", raw.received_at))
-
-    def on_failure(self, raw, outcome):                       # stays in the Inbox
-        self._set_categories(raw.external_id, ["Beacon: Error"])
-```
-
-### 6.5 Gmail, pulled (`beacon/channels/gmail.py`)
-
-```python
-class GmailChannel(PulledChannel):
-    kind = "gmail"
-
-    def fetch(self, cursor):
-        history, new_cursor = self._gmail.history_since(cursor)    # CursorExpired on 404
-        msgs = [RawMessage(None, self.id, m["id"], m["threadId"],
-                           from_epoch_ms(m["internalDate"]), m)
-                for m in self._gmail.get_full(history.added_message_ids)
-                if "INBOX" in m["labelIds"]]
-        return Batch(msgs, new_cursor)
-
-    def normalize(self, raw):
-        headers = {h["name"]: h["value"] for h in raw.payload["payload"]["headers"]}
-        if headers.get("Auto-Submitted", "no") != "no":
-            return Noise(reason="auto-reply")
-        text = mime_to_text(raw.payload["payload"])
-        return Message(title=headers.get("Subject", ""),
-                       text=strip_quotes_and_signature(text), original_text=text,
-                       reporter=parse_address(headers["From"]),
-                       conversation_key=raw.thread_key,
-                       has_external_party=self._any_external(headers))
-
-    def on_start(self, raw):
-        self._labels(raw.external_id, add=["Beacon/Processing"])
-
-    def on_success(self, raw, outcome):                       # labels, then archive
-        self._labels(raw.external_id,
-                     add=[f"Beacon/{outcome['number']}",
-                          self._dated_label(outcome["ticket_type"], raw.received_at)],
-                     remove=["Beacon/Processing", "INBOX"])
-
-    # on_noise not overridden: noise is left as it is.
-
-    def on_failure(self, raw, outcome):
-        self._labels(raw.external_id, add=["Beacon/Error"], remove=["Beacon/Processing"])
-```
-
-### 6.6 Monitoring alerts, pushed (`beacon/channels/alerts_api.py`)
-
-```python
-class AlertsApiChannel(PushedChannel):
-    kind = "http-api"
-    route = "/inbox/monitoring-alerts"
-
-    def check(self):
-        if not self.api_key:
-            raise ChannelMisconfigured("api_key is not set")
-
-    def authenticate(self, headers, body):
-        if not hmac.compare_digest(headers.get("x-api-key", ""), self.api_key):
-            raise Unauthorized()
-        return "monitoring-tool"
-
-    def parse(self, body, caller):
-        alert = json.loads(body)
-        return [RawMessage(None, self.id,
-                           external_id=alert["alert_id"],     # the sender's retry key
-                           thread_key=alert["incident_key"],  # repeats run in order
-                           received_at=utcnow(), payload=alert)]
-
-    def normalize(self, raw):
-        a = raw.payload
-        if a["severity"] == "info":
-            return Noise(reason="info-alert")
-        return Message(title=f"[{a['severity']}] {a['app']}: {a['text'][:80]}",
-                       text=a["text"], original_text=a["text"],
-                       reporter="monitoring-tool", conversation_key=raw.thread_key,
-                       has_external_party=False, hints={"service": a["app"]})
-
-    # No hooks: nowhere to show progress. The POST reply says "accepted".
-```
-
-### 6.7 ServiceNow intake, pulled (`beacon/channels/servicenow_intake.py`)
-
-The message already is a ticket. Beacon only routes it (support group and CI).
-
-```python
-class ServiceNowIntakeChannel(PulledChannel):
-    kind = "servicenow-table"
-
-    def fetch(self, cursor):                       # cursor = last sys_updated_on seen
-        rows = self._snow.query(self.table,
-                                f"{self.filter}^sys_updated_on>{cursor}"
-                                f"^sys_updated_by!={self.beacon_user}",   # loop guard 2
-                                order_by="sys_updated_on")
-        msgs = [RawMessage(None, self.id, external_id=r["sys_id"], thread_key=r["sys_id"],
-                           received_at=parse_dt(r["sys_created_on"]), payload=r)
-                for r in rows]
-        return Batch(msgs, rows[-1]["sys_updated_on"] if rows else cursor)
-
-    def normalize(self, raw):
-        t = raw.payload
-        return Message(title=t["short_description"], text=t["description"],
-                       original_text=t["description"], reporter=t["caller_id"],
-                       conversation_key=raw.thread_key, has_external_party=False,
-                       hints={"ticket_id": t["sys_id"], "ticket_number": t["number"]})
-
-    def on_failure(self, raw, outcome):            # tell the intake team on the ticket
-        self._snow.add_work_note(raw.external_id,
-                                 f"Beacon could not route this ticket: {outcome['reason']}")
-```
-
-**Loop rules for this channel:**
-1. Pull only tickets in the "Beacon Intake" group. Routing moves the ticket out of that group,
-   so the next pull doesn't see it. Updates made by Beacon's own ServiceNow user are also
-   skipped.
-2. `route_ticket_step` re-reads the ticket and changes it only if it is still in "Beacon
-   Intake". If an agent already moved it, the outcome is "already routed".
-3. `external_id` is the ticket's `sys_id`, so each ticket is routed once. Routing it again if
-   it returns to the intake group would need the ID to include a counter.
-
-### 6.8 Registry (`beacon/channels/registry.py`)
-
-```python
-CHANNEL_KINDS = {"graph-mail": OutlookChannel, "gmail": GmailChannel,
-                 "http-api": AlertsApiChannel, "servicenow-table": ServiceNowIntakeChannel}
-CHANNELS: dict[str, Channel] = {}
-
-def load_channels(settings):
-    for entry in settings["channels"]:
-        CHANNELS[entry["id"]] = CHANNEL_KINDS[entry["kind"]](entry)
-```
-
-Adding a channel = one class, one line here, one YAML entry. Nothing in `workflows/` changes
-unless the channel needs a new kind of job.
+Ticket creation for every channel uses `tickets/servicenow.py`, which follows the same rules as
+a channel class: ServiceNow calls only.
 
 ## 7. Getting messages in
 
-Every channel ends the same way: save the raw message once, then queue the channel's own workflow
-on `messages:<channel>` with workflow ID `msg:<raw_id>`.
+Every channel ends the same way: save the raw message once, then queue the channel's own
+workflow on `messages:<channel>` with workflow ID `msg:<raw_id>`.
 
 ```python
 # beacon/workflows/intake.py
 def queue_message(channel_id: str, raw_id: int, thread_key: str | None):
-    ch = CHANNELS[channel_id]
     with SetWorkflowID(f"msg:{raw_id}"):
         with SetEnqueueOptions(queue_partition_key=partition_key(channel_id, raw_id, thread_key)):
-            DBOS.enqueue_workflow(f"messages:{channel_id}", WORKFLOWS[ch.workflow], raw_id)
+            DBOS.enqueue_workflow(f"messages:{channel_id}",
+                                  WORKFLOWS[CONFIG[channel_id].workflow], raw_id)
 
 def partition_key(channel_id, raw_id, thread_key):
     return f"{channel_id}:{thread_key}" if thread_key else f"{channel_id}:msg:{raw_id}"
@@ -496,10 +370,10 @@ Schedules, applied by the upkeep worker at start-up:
 ```python
 def register_schedules():
     DBOS.apply_schedules([
-        *[{"schedule_name": f"pull:{ch.id}", "workflow_fn": pull_channel,
-           "schedule": ch.pull_schedule, "context": ch.id,
-           "queue_name": f"pull:{ch.id}"}                     # runs on the owning worker
-          for ch in CHANNELS.values() if isinstance(ch, PulledChannel)],
+        *[{"schedule_name": f"pull:{c.id}", "workflow_fn": pull_channel,
+           "schedule": c.pull_schedule, "context": c.id,
+           "queue_name": f"pull:{c.id}"}                      # runs on the owning worker
+          for c in CONFIG.values() if c.pull_schedule],
         {"schedule_name": "prune-runs", "workflow_fn": prune_runs,
          "schedule": "0 30 2 * * *", "context": None, "queue_name": "upkeep"},
         {"schedule_name": "requeue-orphans", "workflow_fn": requeue_orphans,
@@ -525,19 +399,20 @@ an older cursor only means a few messages are fetched and skipped again.
 ```python
 @app.post("/inbox/{channel_id}")
 async def receive(channel_id: str, request: Request):
-    ch = CHANNELS.get(channel_id)
-    if not isinstance(ch, PushedChannel):
+    cfg = CONFIG.get(channel_id)
+    if cfg is None or cfg.pull_schedule is not None:
         raise HTTPException(404)
+    ch = CHANNELS[channel_id]
     body = await request.body()
     caller = ch.authenticate(dict(request.headers), body)           # 401 if wrong
     results = []
     for raw in ch.parse(body, caller):
         with db.begin() as tx:
             raw_id, is_new = repo.insert_raw_or_get(tx, raw)
-        client.enqueue({"queue_name": f"messages:{ch.id}",
-                        "workflow_name": ch.workflow,
+        client.enqueue({"queue_name": f"messages:{channel_id}",
+                        "workflow_name": cfg.workflow,
                         "workflow_id": f"msg:{raw_id}",
-                        "queue_partition_key": partition_key(ch.id, raw_id, raw.thread_key)},
+                        "queue_partition_key": partition_key(channel_id, raw_id, raw.thread_key)},
                        raw_id)
         results.append({"external_id": raw.external_id,
                         "status": "accepted" if is_new else "duplicate"})
@@ -545,228 +420,200 @@ async def receive(channel_id: str, request: Request):
 ```
 
 **Gap:** save and queue are two actions. If `beacon-web` dies between them, the message is
-saved but not queued. Covered by the sender's retry (finds the row, queues the same ID) and by
-`requeue_orphans` every 5 minutes (queues any message older than 5 minutes with no run;
-queuing an existing ID does nothing).
+saved but not queued. Covered by the sender's retry and by `requeue_orphans` (see review
+finding R1 in `dbos_design_review.md`: this check must not re-queue pruned messages).
 
 ## 8. Workflows: one per channel
 
-Each channel names its workflow in YAML. A workflow is a short function that calls shared
-steps in the order that channel needs, and may add steps only it uses. Two channels may name
-the same workflow if they really are handled the same way; nothing requires it.
+Each channel names its workflow in YAML. The workflow holds everything Beacon decides: noise
+rules, turning the message into text, service matching, AI, the ticket, and what to do in the
+source system at the start and the end. It does that by calling steps; each step that touches a
+system calls a channel method.
 
 ```python
 # beacon/workflows/registry.py
 WORKFLOWS = {
     "process_support_email":    process_support_email,     # outlook-support
-    "process_automated_email":  process_automated_email,   # outlook-automated
-    "process_partner_email":    process_partner_email,     # gmail-partners
-    "process_monitoring_alert": process_monitoring_alert,  # monitoring-alerts
-    "process_snow_intake":      process_snow_intake,       # snow-intake
+    "process_automated_email":  process_automated_email,   # outlook-automated (later)
+    "process_partner_email":    process_partner_email,     # gmail-partners (later)
+    "process_monitoring_alert": process_monitoring_alert,  # monitoring-alerts (later)
+    "process_snow_intake":      process_snow_intake,       # snow-intake (later)
 }
 ```
 
-* The key is the function's own name, which is also the name DBOS stores in each queued row.
-  Renaming a workflow strands rows still carrying the old name, so names are fixed before
-  go-live.
-* The start-up check refuses a channel whose `workflow` is not in `WORKFLOWS`.
-* Every workflow takes one argument, `raw_id`, so `queue_message` and the push endpoint can
-  queue any of them the same way.
-* **Kind and workflow are separate.** `kind` picks the class that talks to the source (fetch,
-  normalize, hooks). `workflow` picks what Beacon does with each message. `outlook-support`
-  and `outlook-automated` share `OutlookChannel` and its Graph code, with their own noise
-  rules, folders and workflow.
+* The key is the function's own name, which DBOS also stores in each queued row. Renaming a
+  workflow strands rows with the old name, so names are fixed before go-live.
+* The start-up check refuses a channel whose `workflow` is not in `WORKFLOWS`, or whose
+  workflow calls steps for a different kind of channel.
+* Every workflow takes one argument, `raw_id`.
 
-### 8.1 The steps (`beacon/workflows/steps.py`)
+### 8.1 Steps that call a channel (`beacon/workflows/outlook_steps.py`)
 
-The decorator sits on each step's own definition. Calling a decorated function from inside a
-workflow is what makes it a checkpointed step: DBOS saves its result, and on a resume returns
-the saved result instead of running it again. Steps take IDs and return plain dicts, because
-DBOS stores their inputs and results in Postgres.
+Thin wrappers: look up the message's channel, call one method, let errors raise.
 
 ```python
-HOOK_RETRIES = dict(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)
-
-# ---- channel hooks ----
-@DBOS.step()
-def on_start_step(raw_id: int) -> None:
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)
+def outlook_set_categories_step(raw_id: int, add: list[str], remove: list[str] = []) -> None:
     raw = repo.load_raw(raw_id)
-    try:
-        CHANNELS[raw.channel_id].on_start(raw)
-    except Exception:
-        DBOS.logger.warning("on_start failed for %s", raw_id)     # deliberate: not fatal
+    CHANNELS[raw.channel_id].set_categories(raw.external_id, add=add, remove=remove)
 
-@DBOS.step(**HOOK_RETRIES)
-def on_success_step(raw_id: int, outcome: dict) -> None:
-    raw = repo.load_raw(raw_id); CHANNELS[raw.channel_id].on_success(raw, outcome)
-
-@DBOS.step(**HOOK_RETRIES)
-def on_noise_step(raw_id: int, outcome: dict) -> None:
-    raw = repo.load_raw(raw_id); CHANNELS[raw.channel_id].on_noise(raw, outcome)
-
-@DBOS.step(**HOOK_RETRIES)
-def on_failure_step(raw_id: int, outcome: dict) -> None:
-    raw = repo.load_raw(raw_id); CHANNELS[raw.channel_id].on_failure(raw, outcome)
-
-# ---- shared work ----
-@DBOS.step()
-def normalize_step(raw_id: int) -> dict:
+@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=30, backoff_rate=2)
+def outlook_move_step(raw_id: int, path: str) -> None:
     raw = repo.load_raw(raw_id)
-    return CHANNELS[raw.channel_id].normalize(raw).to_dict()
+    CHANNELS[raw.channel_id].move(raw.external_id, path)
+```
+
+Gmail and ServiceNow intake get their own small files the same way (`gmail_steps.py`,
+`snow_steps.py`).
+
+### 8.2 Shared Beacon steps (`beacon/workflows/steps.py`)
+
+```python
+@DBOS.step()
+def read_email_step(raw_id: int, channel_id: str) -> dict:     # no network call
+    raw = repo.load_raw(raw_id)
+    rules = CONFIG[channel_id].settings["noise_rules"]
+    noise = noise_rules.first_match(rules, raw.payload)        # beacon/rules/noise.py
+    if noise:
+        return {"type": "noise", "reason": noise}
+    text = html_to_text(raw.payload["body"]["content"])       # beacon/text.py
+    return {"type": "message", "title": raw.payload["subject"],
+            "text": strip_quotes_and_signature(text), "original_text": text,
+            "reporter": raw.payload["from"]["emailAddress"]["address"],
+            "conversation_key": raw.thread_key,
+            "has_external_party": external.any_external(raw.payload, CONFIG[channel_id].settings)}
 
 @DBOS.step()
-def match_service_step(msg: dict) -> dict | None:
-    s = match_service(Message.from_dict(msg))
-    return s.to_dict() if s else None                    # None -> default triage group
+def match_service_step(msg: dict) -> dict | None: ...           # None -> default triage group
 
 @DBOS.step(retries_allowed=True, max_attempts=4, interval_seconds=5, backoff_rate=2)
-def ai_triage_step(msg: dict, service: dict | None) -> dict:
-    return ai_triage(Message.from_dict(msg), service).to_dict()   # kind, title, summary
+def ai_triage_step(msg: dict, service: dict | None) -> dict: ... # kind, title, summary
 
 @DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
 def create_ticket_step(raw_id: int, msg: dict, service: dict | None, triage: dict) -> dict:
-    existing = servicenow.find_ticket_by_message_id(raw_id)       # guards against doubles
+    existing = servicenow.find_ticket_by_message_id(raw_id)    # see review finding R4
     return existing or servicenow.create_ticket(raw_id, msg, service, triage)
 
-@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
-def route_ticket_step(raw_id: int, msg: dict, service: dict | None) -> dict:
-    t = servicenow.get_ticket(msg["hints"]["ticket_id"])
-    if t["assignment_group"] != INTAKE_GROUP:
-        return {"number": t["number"], "already_routed": True}    # an agent got there first
-    return servicenow.route_ticket(t["sys_id"], service)          # group + CI only
-
-# ---- Beacon's own tables (exactly once) ----
 @ds.transaction()
-def record_outcome_step(raw_id: int, outcome: dict) -> None:
-    repo.save_outcome(ds.sql_session, raw_id, outcome)
+def record_outcome_step(raw_id: int, outcome: dict) -> None: ...
 
 @ds.transaction()
-def record_hook_failed_step(raw_id: int, hook: str) -> None:
-    repo.mark_hook_failed(ds.sql_session, raw_id, hook)
-
-# ---- shared ending: record, then exactly one end hook ----
-def finish(raw_id: int, outcome: dict):          # plain function, called from workflows
-    record_outcome_step(raw_id, outcome)
-    end_hook = {"ticket": on_success_step, "noise": on_noise_step,
-                "error": on_failure_step}[outcome["kind"]]
-    try:
-        end_hook(raw_id, outcome)
-    except Exception:
-        record_hook_failed_step(raw_id, end_hook.__name__)
-    if outcome["kind"] == "error":
-        raise RuntimeError(outcome["reason"])    # so the run shows as ERROR in DBOS
+def record_filing_failed_step(raw_id: int, reason: str) -> None: ...   # admin screen
 ```
 
-### 8.2 `process_support_email` (`workflows/support_email.py`)
+`noise_rules`, `html_to_text`, `strip_quotes_and_signature` and `external` are plain Python
+modules: Beacon's rules, used by workflows, with no channel or DBOS import.
 
-Mail written by people: AI reads it, decides incident or request, and writes the title.
+### 8.3 `process_support_email` (`workflows/support_email.py`)
+
+Everything for this mailbox is visible in one function, top to bottom.
 
 ```python
 @DBOS.workflow(max_recovery_attempts=5)
 def process_support_email(raw_id: int):
-    on_start_step(raw_id)
+    channel_id = "outlook-support"                              # or read once from the raw row
+
+    # start: show that Beacon has it (a failure here is not fatal)
     try:
-        msg = normalize_step(raw_id)
+        outlook_set_categories_step(raw_id, add=["Beacon: Processing"])
+    except Exception:
+        pass
+
+    try:
+        msg = read_email_step(raw_id, channel_id)
         if msg["type"] == "noise":
-            outcome = {"kind": "noise", "reason": msg["reason"]}
-        else:
-            service = match_service_step(msg)
-            triage  = ai_triage_step(msg, service)
-            ticket  = create_ticket_step(raw_id, msg, service, triage)
-            outcome = {"kind": "ticket", "number": ticket["number"],
-                       "ticket_type": triage["kind"]}         # "incident" or "request"
+            record_outcome_step(raw_id, {"kind": "noise", "reason": msg["reason"]})
+            file_email(raw_id, tags=["Beacon: Noise"], folder="Noise")
+            return
+        service = match_service_step(msg)
+        triage  = ai_triage_step(msg, service)
+        ticket  = create_ticket_step(raw_id, msg, service, triage)
+    except Exception as e:                                      # a step ran out of retries
+        record_outcome_step(raw_id, {"kind": "error", "reason": str(e)})
+        file_email(raw_id, tags=["Beacon: Error"], folder=None) # stays in the Inbox
+        raise                                                   # run shows as ERROR
+
+    record_outcome_step(raw_id, {"kind": "ticket", "number": ticket["number"],
+                                 "ticket_type": triage["kind"]})
+    file_email(raw_id, tags=[f"Beacon: {ticket['number']}"],
+               folder="Incidents" if triage["kind"] == "incident" else "Requests")
+
+def file_email(raw_id: int, tags: list[str], folder: str | None):
+    """Plain helper, not a step: calls two steps. Records a filing failure instead of raising."""
+    try:
+        outlook_set_categories_step(raw_id, add=tags, remove=["Beacon: Processing"])
+        if folder:
+            outlook_move_step(raw_id, dated_folder_step(raw_id, folder))  # "Incidents/2026/12-December"
     except Exception as e:
-        outcome = {"kind": "error", "reason": str(e)}         # a step ran out of retries
-    finish(raw_id, outcome)
+        record_filing_failed_step(raw_id, str(e))
 ```
 
-### 8.3 `process_automated_email` (`workflows/automated_email.py`)
+`dated_folder_step` builds the path from the message's received date. It is a step because it
+reads the database, and a workflow body must not.
 
-Mail sent by machines in a fixed format. No AI: the subject is parsed with the channel's
-`subject_pattern`, the app name finds the service, and repeats of one open alert add a note
-instead of a new ticket.
+### 8.4 `process_automated_email` (later, `workflows/automated_email.py`)
+
+Same `OutlookChannel`, different workflow: no AI; the subject is parsed with the channel's
+`subject_pattern`; if a ticket for that alert is already open, the repeat is filed under that
+ticket instead of creating a new one. (Adding a note to the open ticket would edit a ticket,
+which Phase 1 does not allow.)
 
 ```python
-@DBOS.step()
-def parse_subject_step(raw_id: int, msg: dict) -> dict:
-    raw = repo.load_raw(raw_id)
-    return CHANNELS[raw.channel_id].parse_subject(msg["title"])  # {"severity", "app", "text"}
-
-@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
-def find_open_alert_ticket_step(parsed: dict) -> dict | None:
-    return servicenow.find_open_ticket(app=parsed["app"], text=parsed["text"])
-
-@DBOS.step(retries_allowed=True, max_attempts=5, interval_seconds=10, backoff_rate=2)
-def add_repeat_note_step(raw_id: int, ticket: dict) -> dict:
-    return servicenow.add_work_note_once(ticket["sys_id"], key=f"msg:{raw_id}",
-                                         text="Alert repeated")      # safe to repeat
-
 @DBOS.workflow(max_recovery_attempts=5)
 def process_automated_email(raw_id: int):
-    on_start_step(raw_id)
+    channel_id = "outlook-automated"
     try:
-        msg = normalize_step(raw_id)
+        msg = read_email_step(raw_id, channel_id)
         if msg["type"] == "noise":
-            outcome = {"kind": "noise", "reason": msg["reason"]}
+            record_outcome_step(raw_id, {"kind": "noise", "reason": msg["reason"]})
+            file_email(raw_id, tags=["Beacon: Noise"], folder="Noise")
+            return
+        parsed = parse_subject_step(raw_id, channel_id)         # severity, app, text
+        open_t = find_open_alert_ticket_step(parsed)
+        if open_t:
+            ticket = open_t
         else:
-            parsed  = parse_subject_step(raw_id, msg)
-            open_t  = find_open_alert_ticket_step(parsed)
-            if open_t:
-                ticket = add_repeat_note_step(raw_id, open_t)
-            else:
-                service = match_service_step({**msg, "hints": {"service": parsed["app"]}})
-                triage  = {"kind": "incident", "short_description": msg["title"],
-                           "summary": parsed["text"]}           # fixed, no AI call
-                ticket  = create_ticket_step(raw_id, msg, service, triage)
-            outcome = {"kind": "ticket", "number": ticket["number"], "ticket_type": "incident"}
+            service = match_service_step({**msg, "hints": {"service": parsed["app"]}})
+            ticket  = create_ticket_step(raw_id, msg, service,
+                                         {"kind": "incident", "short_description": msg["title"],
+                                          "summary": parsed["text"]})   # fixed, no AI
     except Exception as e:
-        outcome = {"kind": "error", "reason": str(e)}
-    finish(raw_id, outcome)
+        record_outcome_step(raw_id, {"kind": "error", "reason": str(e)})
+        file_email(raw_id, tags=["Beacon: Error"], folder=None)
+        raise
+    record_outcome_step(raw_id, {"kind": "ticket", "number": ticket["number"],
+                                 "ticket_type": "incident"})
+    file_email(raw_id, tags=[f"Beacon: {ticket['number']}"], folder="Alerts")
 ```
 
-`parse_subject` is a private helper on `OutlookChannel` that only this workflow calls; it reads
-`subject_pattern` from the channel's YAML. A channel-specific step like this calls into its own
-channel class in the same way the hooks do.
+No "Processing" tag here: nobody reads this mailbox while Beacon works on it.
 
-### 8.4 `process_partner_email` and `process_monitoring_alert`
+### 8.5 Other workflows (later)
 
-Today both look like `process_support_email`: normalize, match, AI triage, create ticket. They
-are separate functions so each can change on its own later, for example partner mail getting a
-contract check, or alerts skipping AI like 8.3.
-
-### 8.5 `process_snow_intake` (`workflows/snow_intake.py`)
-
-```python
-@DBOS.workflow(max_recovery_attempts=5)
-def process_snow_intake(raw_id: int):
-    on_start_step(raw_id)
-    try:
-        msg = normalize_step(raw_id)
-        service = match_service_step(msg)
-        ticket  = route_ticket_step(raw_id, msg, service)     # no AI title rewrite
-        outcome = {"kind": "ticket", "number": ticket["number"], "ticket_type": "existing"}
-    except Exception as e:
-        outcome = {"kind": "error", "reason": str(e)}
-    finish(raw_id, outcome)
-```
+| Workflow | Channel | Differences from `process_support_email` |
+|---|---|---|
+| `process_partner_email` | `GmailChannel` | Gmail steps: labels instead of categories, archive instead of a folder move. |
+| `process_monitoring_alert` | `AlertsApiChannel` | No start or end steps in the source; reads the alert JSON instead of an email. |
+| `process_snow_intake` | `ServiceNowIntakeChannel` | Routes the existing ticket (group and CI) only if it is still in the intake group; no AI; on failure adds a work note. Needs its own decision: it edits tickets. |
 
 ### 8.6 Rules for workflow code
 
-* **The workflow body is not a step.** The `if`, the `try` and building the outcome run again
-  on every resume, so they must make no outside calls and read no clock. Anything else goes in
-  a step.
+* **The workflow body is not a step.** The `if`, the `try`, building outcomes and helpers like
+  `file_email` run again on every resume, so they make no outside calls, read no database and
+  read no clock. Those go in steps.
 * **What a resume looks like:** if the worker crashes during `create_ticket_step`, the
-  restarted worker runs `process_support_email(41)` from the top. `on_start_step`,
-  `normalize_step`, `match_service_step` and `ai_triage_step` return saved results with no
-  Outlook or Foundry call. `create_ticket_step` runs again, and its ServiceNow lookup finds the
-  ticket if the first attempt had created it.
-* **Changing a workflow's steps** while runs may be in progress needs `DBOS.patch` (section
-  11.2). Because each channel has its own workflow, a patch to one never touches another
+  restarted worker runs `process_support_email(41)` from the top. Every step that finished
+  returns its saved result with no Outlook or Foundry call; `create_ticket_step` runs again,
+  and its ServiceNow lookup finds the ticket if the first attempt had created it.
+* **Changing a workflow's steps** while runs may be in progress needs `DBOS.patch` or a drain
+  (section 11.2). Each channel has its own workflow, so a change to one never touches another
   channel's runs.
-* **The cost of one workflow per channel:** the same order of steps is repeated in several
-  short functions. The work itself (the duplicate-ticket check, the hooks, `finish`) lives in
-  shared steps, so a fix there reaches every channel. A change to the order has to be made in
-  each workflow that needs it.
+* **The cost of explicit workflows:** the start and end (tag, record, file) are written out in
+  each workflow instead of once. Shared helpers (`file_email`, the step files) keep each
+  workflow to about 30 lines.
+* **Not every message reaches an ending.** A run cancelled by an admin, one that crashed the
+  worker 5 times, or one stranded by a version change stops before `file_email`. An upkeep
+  check must find messages with no outcome after N minutes and alert (review finding R3).
 
 ## 9. Service sync
 
@@ -935,20 +782,23 @@ beacon/
 │   │   ├── datasource.py         # ds = SQLAlchemyDatasource (created before launch)
 │   │   └── repo.py
 │   ├── channels/
-│   │   ├── base.py               # Channel, PulledChannel, PushedChannel, RawMessage, Batch
+│   │   ├── base.py               # RawMessage, Batch, PulledChannel, PushedChannel
 │   │   ├── outlook.py
 │   │   ├── gmail.py              # later
 │   │   ├── alerts_api.py         # later
 │   │   ├── servicenow_intake.py  # later
-│   │   └── registry.py
+│   │   └── registry.py           # ChannelConfig, CONFIG, CHANNELS
 │   ├── services/                 # base.py, servicenow_cmdb.py, registry.py, diff.py, matching.py
 │   ├── triage/ai.py
+│   ├── rules/noise.py            # noise rule matching (no channel or DBOS import)
+│   ├── text.py                   # html_to_text, strip_quotes_and_signature
 │   ├── tickets/servicenow.py     # find_ticket_by_message_id, create_ticket, get_ticket, route_ticket
 │   └── workflows/
 │       ├── queues.py             # register_queues, queues_for, register_schedules
 │       ├── intake.py             # queue_message, partition_key
 │       ├── pull.py               # pull_channel
-│       ├── steps.py              # shared steps, hooks, finish()
+│       ├── steps.py              # read_email, match, AI, ticket, record outcome
+│       ├── outlook_steps.py      # outlook_set_categories_step, outlook_move_step, dated_folder_step
 │       ├── registry.py           # WORKFLOWS: name -> function
 │       ├── support_email.py      # process_support_email
 │       ├── automated_email.py    # process_automated_email (later)

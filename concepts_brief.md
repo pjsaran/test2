@@ -1679,7 +1679,7 @@ None of these have a baseline today.
       checking its per-key limit, deduplication, schedules, licence and
       Artifactory availability; then Beacon's own engine.
 
-36. **Channel naming and hooks (2026-12-18).** Replaces the "verbs only" part of decision 34
+36. **Channel naming and hooks (2026-12-18). Hooks superseded by decision 38.** Replaces the "verbs only" part of decision 34
     for channels. `PolledChannel` is renamed `PulledChannel`, to pair with `PushedChannel`.
     Channels keep verbs for what Beacon asks of them (`check`, `fetch`, `start_cursor`,
     `normalize`, `authenticate`, `parse`) and gain `on_` hooks for what has happened:
@@ -1697,6 +1697,14 @@ None of these have a baseline today.
     exactly one worker, checked at start-up. Phase 1 runs one worker. Recovery works per
     worker by name on one machine; more than one machine means revisiting Conductor. See
     `dbos_patterns_for_beacon.md`.
+
+38. **Channels only talk to their system (2026-12-18).** Replaces decision 36's hooks. A
+    channel class wraps one outside system and holds only calls to it: `OutlookChannel` reads,
+    searches, tags, creates and removes folders, and moves mail. No `on_start` / `on_success` /
+    `on_noise` / `on_failure`, no `normalize`, no noise rules. Everything Beacon decides is in
+    the channel's workflow, which calls thin steps around channel methods and ends with its own
+    explicit actions. Pulled channels share only `start_cursor` and `fetch`; pushed channels
+    share `authenticate` and `parse`. See `dbos_patterns_for_beacon.md` sections 6 and 8.
 
 **Superseded first-review text:** Analysis items 2 (per-app threshold
 location), 9 (setting changed knowledge aside), 11 (approval inside
