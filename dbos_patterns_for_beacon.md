@@ -563,3 +563,285 @@ retry never applies the write twice. Use `SQLAlchemyDatasource` (created **befor
   Traces through OpenTelemetry if `dbos[otel]` is in Artifactory.
 * An admin "failed or stuck runs" page using `list_workflows`, `resume_workflow` and
   `fork_workflow` through `DBOSClient`.
+
+## 9. Three channels, one workflow
+
+Three example channels show that `process_message` never changes. Only the channel class and
+the way a message arrives differ.
+
+| Channel id | Kind | How mail arrives | Thread key | How status is shown |
+|---|---|---|---|---|
+| `outlook-support` | `graph-mail` | Polled every 30 s (Graph delta) | Outlook `conversationId` | Categories, then move to a dated folder |
+| `gmail-partners` | `gmail` | Polled every 60 s (Gmail history) | Gmail `threadId` | Labels, then archive with a dated label |
+| `monitoring-alerts` | `http-api` | Pushed: the monitoring tool POSTs JSON to Beacon | The alert's `incident_key` | Nowhere to show it; the POST reply says "accepted" |
+
+### 9.1 The interface (`beacon/channels/base.py`)
+
+```python
+@dataclass
+class RawMessage:
+    id: int | None            # Beacon's ID, set when saved
+    channel_id: str
+    external_id: str          # unique within the channel: Graph ID, Gmail ID, caller's key
+    thread_key: str | None    # needed before the message is queued (partition key)
+    received_at: datetime
+    payload: dict             # anything; only the channel reads it
+
+@dataclass
+class Batch:
+    messages: list[RawMessage]
+    next_cursor: str
+
+class Channel:                                   # every channel
+    id: str
+    kind: str
+    def check(self) -> None: ...                 # connection and permissions; raise if not OK
+    def normalize(self, raw: RawMessage) -> Message | Noise: ...   # no network calls
+    def update_status(self, raw, status, outcome=None) -> None:     # default: nothing to show
+        pass
+
+class PolledChannel(Channel):                    # Beacon goes and gets the mail
+    poll_schedule: str                           # cron with seconds, from YAML
+    def start_cursor(self, since: datetime) -> str: ...
+    def fetch(self, cursor: str) -> Batch: ...   # all new since cursor, or raise; never partial
+                                                 # raises CursorExpired if the cursor is too old
+
+class PushedChannel(Channel):                    # another system sends the mail to Beacon
+    route: str                                   # "/inbox/monitoring-alerts"
+    def authenticate(self, headers: dict, body: bytes) -> str: ...   # caller name, or raise
+    def parse(self, body: bytes, caller: str) -> list[RawMessage]: ...
+```
+
+### 9.2 Channel 1: Outlook, polled (`beacon/channels/outlook.py`)
+
+```python
+class OutlookChannel(PolledChannel):
+    kind = "graph-mail"
+
+    def check(self):
+        self._graph.get(f"/users/{self.mailbox}/mailFolders/inbox")   # 403 -> clear error
+
+    def start_cursor(self, since):
+        return self._graph.delta_link_from(since)          # first run: no old history
+
+    def fetch(self, cursor):
+        pages = self._graph.delta(cursor)                  # follows every page or raises
+        msgs = [RawMessage(id=None, channel_id=self.id,
+                           external_id=m["id"],            # immutable ID
+                           thread_key=m["conversationId"],
+                           received_at=parse_dt(m["receivedDateTime"]),
+                           payload=m)
+                for m in pages.items if not m.get("@removed")]
+        return Batch(msgs, pages.delta_link)
+
+    def normalize(self, raw):
+        mail = raw.payload
+        for rule in self.noise_rules:                      # out-of-office, auto-replies ...
+            if rule.matches(mail):
+                return Noise(reason=rule.name)
+        text = html_to_text(mail["body"]["content"])
+        return Message(title=mail["subject"],
+                       text=strip_quotes_and_signature(text),
+                       original_text=text,
+                       reporter=mail["from"]["emailAddress"]["address"],
+                       conversation_key=raw.thread_key,
+                       has_external_party=self._any_external(mail))
+
+    def update_status(self, raw, status, outcome=None):
+        if status == "processing":
+            self._set_categories(raw.external_id, ["Beacon: Processing"])
+            return
+        self._set_categories(raw.external_id, self._tags_for(outcome))  # "Beacon: INC0012345"
+        folder = self._folder_for(outcome, raw.received_at)  # "Incidents/2026/12-December"
+        if folder:                                            # None -> stay in the Inbox
+            self._move(raw.external_id, folder)
+```
+
+### 9.3 Channel 2: Gmail, polled (`beacon/channels/gmail.py`)
+
+Same verbs, different service. Gmail has no folders or categories, only labels.
+
+```python
+class GmailChannel(PolledChannel):
+    kind = "gmail"
+
+    def check(self):
+        self._gmail.users().getProfile(userId=self.mailbox).execute()
+
+    def start_cursor(self, since):
+        return self._gmail.profile_history_id()            # start from "now"
+
+    def fetch(self, cursor):
+        history, new_cursor = self._gmail.history_since(cursor)   # raises CursorExpired on 404
+        msgs = [RawMessage(id=None, channel_id=self.id,
+                           external_id=m["id"],
+                           thread_key=m["threadId"],
+                           received_at=from_epoch_ms(m["internalDate"]),
+                           payload=m)
+                for m in self._gmail.get_full(history.added_message_ids)
+                if "INBOX" in m["labelIds"]]
+        return Batch(msgs, new_cursor)
+
+    def normalize(self, raw):
+        mail = raw.payload
+        headers = {h["name"]: h["value"] for h in mail["payload"]["headers"]}
+        if headers.get("Auto-Submitted", "no") != "no":
+            return Noise(reason="auto-reply")
+        text = mime_to_text(mail["payload"])
+        return Message(title=headers.get("Subject", ""),
+                       text=strip_quotes_and_signature(text),
+                       original_text=text,
+                       reporter=parse_address(headers["From"]),
+                       conversation_key=raw.thread_key,
+                       has_external_party=self._any_external(headers))
+
+    def update_status(self, raw, status, outcome=None):
+        if status == "processing":
+            self._labels(raw.external_id, add=["Beacon/Processing"])
+            return
+        label = self._label_for(outcome, raw.received_at)    # "Beacon/Incidents/2026/12-December"
+        self._labels(raw.external_id,
+                     add=[label, f"Beacon/{outcome.get('number', outcome['kind'])}"],
+                     remove=["Beacon/Processing"] + (["INBOX"] if self._archive(outcome) else []))
+```
+
+### 9.4 Channel 3: monitoring alerts, pushed (`beacon/channels/alerts_api.py`)
+
+```python
+class AlertsApiChannel(PushedChannel):
+    kind = "http-api"
+    route = "/inbox/monitoring-alerts"
+
+    def check(self):
+        if not self.api_key:
+            raise ChannelMisconfigured("api_key is not set")
+
+    def authenticate(self, headers, body):
+        if not hmac.compare_digest(headers.get("x-api-key", ""), self.api_key):
+            raise Unauthorized()
+        return "monitoring-tool"
+
+    def parse(self, body, caller):
+        alert = json.loads(body)      # {"alert_id": "A-991", "incident_key": "db-latency",
+                                      #  "severity": "high", "app": "PayPortal", "text": "..."}
+        return [RawMessage(id=None, channel_id=self.id,
+                           external_id=alert["alert_id"],     # the sender's retry key
+                           thread_key=alert["incident_key"],  # repeats of one alert run in order
+                           received_at=utcnow(),
+                           payload=alert)]
+
+    def normalize(self, raw):
+        a = raw.payload
+        if a["severity"] == "info":
+            return Noise(reason="info-alert")
+        return Message(title=f"[{a['severity']}] {a['app']}: {a['text'][:80]}",
+                       text=a["text"], original_text=a["text"],
+                       reporter="monitoring-tool",
+                       conversation_key=raw.thread_key,
+                       has_external_party=False,
+                       hints={"service": a["app"]})          # helps service matching
+
+    # update_status not overridden: there is nowhere to show progress.
+```
+
+### 9.5 How each one reaches the workflow
+
+All three end in the same call: save the raw message once, then queue `process_message` with
+workflow ID `msg:<raw_id>` and the thread key as partition key.
+
+**Channels 1 and 2 (polled):** one generic workflow, `poll_channel`, works for both. It only
+calls `fetch`, so it doesn't know whether it's talking to Outlook or Gmail.
+
+```python
+# beacon/workflows/poll.py  (runs in beacon-worker)
+
+@DBOS.step(retries_allowed=True, max_attempts=3)
+def fetch_step(channel_id: str, cursor: str) -> dict:
+    ch = CHANNELS[channel_id]
+    try:
+        return ch.fetch(cursor).to_dict()
+    except CursorExpired:
+        restart = ch.start_cursor(repo.last_received_at(channel_id) - timedelta(hours=1))
+        return ch.fetch(restart).to_dict()            # overlap is skipped by external_id
+
+@ds.transaction()
+def save_batch_step(channel_id: str, batch: dict) -> list[dict]:
+    new = repo.insert_raw_skip_existing(ds.sql_session, batch["messages"])  # unique (channel, external_id)
+    repo.save_cursor(ds.sql_session, channel_id, batch["next_cursor"])
+    return new                                        # [{"raw_id": 41, "thread_key": "AAQk..."}]
+
+@DBOS.workflow()
+def poll_channel(scheduled_at: datetime, channel_id: str):
+    cursor = load_cursor_step(channel_id)
+    batch = fetch_step(channel_id, cursor)
+    for m in save_batch_step(channel_id, batch):
+        enqueue_message(m["raw_id"], m["thread_key"])
+
+def enqueue_message(raw_id: int, thread_key: str | None):
+    with SetWorkflowID(f"msg:{raw_id}"):
+        with SetEnqueueOptions(queue_partition_key=thread_key or f"msg:{raw_id}"):
+            DBOS.enqueue_workflow("messages", process_message, raw_id)
+```
+
+```python
+# beacon/workflows/queues.py
+def register_schedules(settings):
+    for ch in CHANNELS.values():
+        if isinstance(ch, PolledChannel):
+            DBOS.create_schedule(schedule_name=f"poll:{ch.id}", workflow_fn=poll_channel,
+                                 schedule=ch.poll_schedule,   # "*/30 * * * * *" / "0 * * * * *"
+                                 context=ch.id)
+```
+
+**Channel 3 (pushed):** no schedule and no poll. The monitoring tool calls `beacon-web`.
+`beacon-web` doesn't run DBOS, so it saves with a normal database transaction and queues the
+workflow through `DBOSClient`.
+
+```python
+# beacon/web/inbox.py  (runs in beacon-web)
+
+@app.post("/inbox/{channel_id}")
+async def receive(channel_id: str, request: Request):
+    ch = CHANNELS.get(channel_id)
+    if not isinstance(ch, PushedChannel):
+        raise HTTPException(404)
+    body = await request.body()
+    caller = ch.authenticate(dict(request.headers), body)          # 401 if wrong key
+    results = []
+    for raw in ch.parse(body, caller):
+        with db.begin() as tx:
+            raw_id, is_new = repo.insert_raw_or_get(tx, raw)        # same unique key as polling
+        client.enqueue({"queue_name": "messages",
+                        "workflow_name": "process_message",
+                        "workflow_id": f"msg:{raw_id}",             # a retried POST can't double it
+                        "queue_partition_key": raw.thread_key or f"msg:{raw_id}"},
+                       raw_id)
+        results.append({"external_id": raw.external_id,
+                        "status": "accepted" if is_new else "duplicate"})
+    return {"results": results}                                     # before processing, not after
+```
+
+**Gap in the push path, and its fix:** the insert and the enqueue are two separate actions.
+If `beacon-web` crashes between them, the message is saved but never queued. Two things cover
+it:
+* the sender retries on any error, and the retry finds the saved row and queues it with the
+  same workflow ID;
+* a `requeue_orphans` schedule in `beacon-worker` (every 5 minutes) queues any raw message
+  older than 5 minutes with no outcome and no run. Queuing an ID that already exists does
+  nothing, so it is safe to repeat.
+
+### 9.6 Same email flow, three starts
+
+| Step | Outlook | Gmail | Monitoring alert |
+|---|---|---|---|
+| Arrives | `poll:outlook-support` fires every 30 s | `poll:gmail-partners` fires every 60 s | POST to `/inbox/monitoring-alerts` |
+| Saved | `save_batch_step` (with cursor) | `save_batch_step` (with cursor) | `insert_raw_or_get` in `beacon-web` |
+| Queued | `msg:<raw_id>`, partition `conversationId` | `msg:<raw_id>`, partition `threadId` | `msg:<raw_id>`, partition `incident_key` |
+| `mark_processing_step` | Category "Beacon: Processing" | Label "Beacon/Processing" | Nothing (default) |
+| `normalize_step` | Noise rules, HTML to text | Header check, MIME to text | Severity check, `hints.service` |
+| Match, AI, ticket | Same code | Same code | Same code (uses the `app` hint) |
+| `finish_at_source_step` | Category + move to `Incidents/2026/12-December` | Labels + archive | Nothing (default) |
+
+`register_channels` in the registry adds two lines to `CHANNEL_KINDS`:
+`"gmail": GmailChannel` and `"http-api": AlertsApiChannel`. Nothing in `workflows/` changes
+when a channel is added.
