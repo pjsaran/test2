@@ -1159,6 +1159,21 @@ None of these have a baseline today.
   (2026-12-16). The service is found by identifier, so the whole knowledge of
   that one service is sent to the AI as context. No embeddings are made or
   stored.
+* **A separate AI call to clean each email.** Rejected by author: service
+  matching and the safety checks must read the original text, and one AI
+  call means one place to defend against hidden instructions.
+* **Lifecycle hooks on the Channel (`on_process_start`, `on_process_retry`).**
+  Rejected by author: task events belong to `Task`; adapters expose verbs.
+* **Building Beacon's own queue and workflow engine.** Not chosen by author:
+  DBOS covers the same design and passed the crash, per-key and
+  deduplication trials. Kept as the fallback.
+* **pg_durable (Microsoft).** Rejected: a Postgres extension that must be
+  preloaded on the server, which Amazon RDS is unlikely to allow; workflows
+  are written in SQL; it also needs a separate runtime process.
+* **Absurd (Earendil Works).** Not chosen for now: younger, and per-key
+  limits and schedules are unconfirmed. First fallback after DBOS.
+* **Temporal.** Rejected by author: needs a separate server cluster or the
+  paid cloud service.
 * **Deleting services.** Rejected by author. Services are only retired, and
   retired services are view-only.
 * **Holding every sync change for approval.** Rejected by author after
@@ -1626,6 +1641,43 @@ None of these have a baseline today.
       `In-Reply-To`), the external-address check on To and CC, and stripping
       quoted text and signatures. Beacon core works only on the normalised
       intake item and never reads email fields.
+
+34. **Class naming and AI calls (2026-12-18).**
+    * `Task` (framework) has lifecycle hooks with Celery names: `on_start`,
+      `run`, `on_success`, `on_retry`, `on_failure`, `on_finish`.
+    * `Channel` and `ServiceSource` (adapters) have verbs only. Channel:
+      `check`, `fetch` (polled), `normalize`, `update_status(raw, status,
+      outcome)`. ServiceSource: `check`, `fetch_all`.
+    * Email clean-up stays in Python. One AI call per email, after service
+      matching, returns the kind, the ticket title and a summary. The ticket
+      also carries the original email text.
+    * Details and an example: `channel_interface.md` section 15.
+
+35. **Workflow engine: DBOS Transact (2026-12-18).** Beacon uses the `dbos`
+    Python package (MIT, in Artifactory), without DBOS Conductor, for queues,
+    workflows, saved steps, retries, schedules and waits. It replaces Beacon's
+    own queue engine (`queue_design.md`) and `workflow_engine.md`, which stay as
+    the fallback design. See `dbos_comparison.md`.
+    * One message is one workflow. Its ID and every idempotency key use
+      Beacon's own IDs (`message:<channel>:<id>`), never `DBOS.workflow_id`,
+      because a forked workflow gets a new ID.
+    * One email per thread: a partitioned queue with
+      `partition_concurrency=1`, keyed by the conversation key (the message's
+      own ID when it has none).
+    * One service sync at a time: `deduplication_id`.
+    * Each worker process has a fixed `executor_id`; systemd restarts it and
+      it recovers its own work.
+    * `application_version` is set by Beacon, not the default code hash. The
+      deploy runbook drains work first, or forks stranded runs onto the new
+      version afterwards.
+    * Every outside call has its own timeout. The stop switch and "service
+      sync enabled" stay Beacon's own flags. Step results use a JSON
+      serializer.
+    * Still to test: Postgres on the RDS version, two worker processes,
+      schedules, table growth and clean-up.
+    * Fallback, if DBOS fails those tests: Absurd (Earendil Works), after
+      checking its per-key limit, deduplication, schedules, licence and
+      Artifactory availability; then Beacon's own engine.
 
 **Superseded first-review text:** Analysis items 2 (per-app threshold
 location), 9 (setting changed knowledge aside), 11 (approval inside

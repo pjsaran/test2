@@ -67,18 +67,23 @@ class RawMessage:     # what the channel returned, before any rules
                               #   Graph: internetMessageId
                               #   API: caller's idempotency key
     received_at: datetime
-    payload: dict             # the original, stored as-is for replay and re-testing
+    payload: dict             # the original, any shape, stored as-is for replay
+                              #   Outlook: the email as Graph returned it
+                              #   API: the JSON body that was posted
+                              # Beacon never reads it; only its channel does
     attachment_refs: list[AttachmentRef]   # names, sizes, types; content fetched later
 
-class Message:        # what Beacon core works on; no email fields
+class Message:        # what Beacon core works on; the same for every channel
     channel_id: str
     external_id: str
-    thread_key: str | None    # None if the channel has no threads
-    sender: Party             # address or user id, display name
+    title: str | None         # email subject; an API's "summary" field
+    text: str                 # cleaned text that matching runs on
+    original_text: str        # as received; goes on the ticket for people
+    reporter: Party           # email address, or a user id from an API
     participants: list[Party] # everyone else on it (To, CC for email)
-    has_external_participant: bool   # the channel decides what "external" means
-    subject: str | None
-    body_text: str            # cleaned: quoted replies and signatures removed
+    conversation_key: str | None   # email conversation; an API's case id;
+                              #   None if the channel has no conversations
+    has_external_party: bool  # the channel decides what "external" means
     attachments: list[AttachmentRef]
     received_at: datetime
     hints: dict               # optional channel facts core may use, e.g. a CI
@@ -382,6 +387,8 @@ there until a person moves them. Beacon doesn't come back to them.
 
 ## 12. Decided: processing stages and channel hooks (2026-12-16)
 
+*Superseded by section 15: method names have changed. Kept for history.*
+
 *This replaces the two-function table in section 11. The author asked for named
 stages, with the channel able to act at each one (mark, move, anything else),
 and left the naming to this design.*
@@ -527,6 +534,8 @@ So one email costs: 1 read (poll) + attachment reads (if any) + 1–2 writes
 
 ## 14. Proposal: every task has its own lifecycle (replaces section 12's hook layout)
 
+*Superseded by section 15: method names have changed. Kept for history.*
+
 *The author found section 12 confusing: `message.process` called only
 `on_processing`, while `message.settle` called `on_processed` and `on_failed`.
 They asked for each task to have its own complete lifecycle.*
@@ -581,3 +590,125 @@ steps. The worker calls them; the task decides what each does.
 * The channel interface is now: `prepare` (required), `settle` (required for
   channels that can show outcomes, otherwise does nothing),
   `before_process` and `on_process_retrying` (optional).
+
+## 15. Decided: final class shapes, with one example (2026-12-18)
+
+This section replaces the names in sections 12 and 14. The code in
+`sketches/lifecycle_sketch.py` matches it.
+
+### The rule behind the names
+
+There are two kinds of class, and each uses one naming style:
+
+* **`Task` is the framework.** Only the framework has lifecycle hooks
+  ("something happened"). They use Celery's names, which most Python
+  developers already know.
+* **`Channel` and `ServiceSource` are adapters.** An adapter only has verbs
+  ("do this"). This is the usual rule for adapter interfaces in
+  "ports and adapters" designs: Airbyte connectors have `check`, `discover`,
+  `read`; queue clients have `receive`, `ack`.
+
+So the Channel no longer has `on_process_start` or `on_process_retry`. Those
+were task events. The task hooks now call one channel verb instead.
+
+### `Task` (framework): lifecycle hooks
+
+| Hook | When the worker calls it | Required? |
+| --- | --- | --- |
+| `on_start(ctx)` | Start of every attempt | No (best effort) |
+| `run(ctx)` | The work | **Yes** |
+| `on_success(ctx, result)` | `run` finished without an error | No |
+| `on_retry(ctx, error, next_try_at)` | `run` failed, attempts left | No (best effort) |
+| `on_failure(ctx, error)` | `run` failed, no attempts left | No |
+| `on_finish(ctx)` | At the very end, after success or failure | No |
+
+### `Channel` (adapter): verbs only
+
+| Method | What it does | Required? |
+| --- | --- | --- |
+| `check()` | Tests the connection and permissions. Used by the CLI and the health screen. | Yes |
+| `normalize(raw) -> Message \| Noise` | Applies the channel's own rules: noise, thread key, clean-up, external check. **No AI.** | Yes |
+| `update_status(raw, status, outcome=None)` | Shows where the message is, inside the channel. `status` is `processing`, `retrying` or `finished`. `outcome` is given only with `finished`. | No: does nothing by default |
+| `fetch(cursor)` | `PolledChannel` only: everything new since the cursor | Yes, for polled channels |
+
+The `PushedChannel` verbs (`authenticate`, `parse`, `respond`) are unchanged
+from section 5.
+
+`ServiceSource` follows the same rule: `check()` and `fetch_all()`, no hooks.
+
+Renamed from earlier sections:
+
+| Old | New |
+| --- | --- |
+| `prepare` | `normalize` |
+| `on_process_start` / `before_process` | `update_status(raw, "processing")` |
+| `on_process_retry` / `on_process_retrying` | `update_status(raw, "retrying")` |
+| `settle(raw, outcome)` | `update_status(raw, "finished", outcome)` |
+
+### One AI call per email
+
+Email clean-up stays in Python. The AI is called **once**, after the service
+is matched, and returns three things:
+
+* `kind`: incident or request (unsure means incident);
+* `short_description`: the ticket title;
+* `summary`: the user's problem, without signatures or old replies.
+
+The ticket gets the AI title and summary, **with the original email text
+below them**, so a person can always check what the user actually wrote.
+
+Why not a second AI call to clean the email first:
+
+* Service matching looks for exact URLs, server names and service names. If
+  the AI rewrote or dropped one, the match would fail, and AI would decide the
+  service without anyone noticing.
+* Noise rules and the external-address check must read the original email,
+  never an AI-edited one.
+* The email body is untrusted text. One AI call is one place to defend
+  against instructions hidden in an email.
+* If Foundry is slow or down, noise filtering and service matching keep
+  working, because they don't need it.
+
+### Example: Aisha's email, from Inbox to folder
+
+Aisha writes to the support mailbox:
+
+> **Subject:** PayPortal error
+> Hi team, https://payportal.corp.com/login gives error 500 since 9am.
+> Thanks, Aisha
+> *(signature, then a quoted older email)*
+
+**1. The poller reads it.** `OutlookChannel.fetch(cursor)` returns the email.
+Beacon stores it as message 5001 and adds one row to the queue:
+`channel.message.process` with payload `{"message": 5001}`. The poller is done.
+
+**2. A worker picks up the task.** The worker calls the task's hooks in order.
+
+| Step | Code | What happens in Outlook / ServiceNow |
+| --- | --- | --- |
+| `on_start` | `channel.update_status(raw, "processing")` | Email tagged **Beacon: Processing** |
+| `run` | `channel.normalize(raw)` | Not noise. Python cuts the signature and the quoted email. Thread key = Outlook conversation ID. No external address. |
+| `run` | Beacon core: claim thread, `match_service` | The URL `payportal.corp.com` matches the **PayPortal** service. No AI used. |
+| `run` | `ai_triage(msg, service)` | The one AI call returns: incident; "PayPortal login returns error 500 since 9am"; a two-line summary |
+| `run` | `create_ticket(...)` | **INC0012345** created, assigned to PayPortal's support group, CI = PayPortal. Description = summary + Aisha's original text |
+| `on_success` | Save the outcome and queue `channel.message.settle`, in one transaction | – |
+
+**3. A worker picks up the settle task.**
+
+| Step | Code | What happens in Outlook |
+| --- | --- | --- |
+| `run` | `channel.update_status(raw, "finished", outcome)` | "Beacon: Processing" removed, **Beacon: INC0012345** added, email moved to `Incidents/2026/12-December` |
+
+**If ServiceNow was down at step 2 (Raj's email instead):**
+
+| Attempt | What happens |
+| --- | --- |
+| 1 fails | `on_retry` → `update_status(raw, "retrying")`: tagged **Beacon: Retrying**. Tried again in 10 seconds. |
+| 2–4 fail | Same, with longer waits: 1 min, 5 min, 15 min |
+| 5 fails | `on_failure` saves outcome = failed and queues the settle task |
+| Settle | `update_status(raw, "finished", failed)`: tagged **Beacon: Error**, left in the Inbox for a person |
+
+**A channel that can't show status** (for example an API other systems post
+to) doesn't override `update_status`. Every call does nothing, and the same
+tasks work unchanged.
+

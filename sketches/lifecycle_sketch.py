@@ -7,8 +7,11 @@ NOT production code. It shows the shape only:
   * where the Outlook channel's own rules live.
 
 Database, Graph, Foundry and ServiceNow calls are stubbed with `...` or short
-fake functions. Names follow the proposals in channel_interface.md:
-three-part task names and Celery-style stage names.
+fake functions. Names follow channel_interface.md section 15:
+  * Task (framework) has lifecycle hooks with Celery names: on_start, run,
+    on_success, on_retry, on_failure, on_finish.
+  * Channel (adapter) has verbs only: check, fetch, normalize, update_status.
+  * One AI call per email, after service matching: kind + title + summary.
 """
 
 from __future__ import annotations
@@ -24,21 +27,29 @@ from typing import Literal
 
 @dataclass
 class RawMessage:
-    """Exactly what the channel gave us, stored once by the poller."""
+    """Whatever a channel received, stored once, exactly as it arrived.
+    Beacon never looks inside payload. Only the channel that produced it does."""
     id: int                      # Beacon's own id, e.g. 5001
-    channel_id: str              # "outlook-support"
-    external_id: str             # Graph internetMessageId
-    payload: dict                # full email as read from Graph (body, headers, to, cc ...)
+    channel_id: str              # which configured channel: "outlook-support", "partner-api"
+    external_id: str             # the channel's own id for it; with channel_id, unique
+                                 #   Outlook: internetMessageId
+                                 #   API:     the caller's idempotency key
+    received_at: datetime
+    payload: dict                # the original, any shape:
+                                 #   Outlook: the email as Graph returned it
+                                 #   API:     the JSON body that was posted
 
 
 @dataclass
 class Message:
-    """The cleaned message Beacon core works on. No email-specific fields."""
-    subject: str
-    body_text: str
-    sender: str
-    thread_key: str | None
-    has_external_participant: bool
+    """What Beacon core works on. The same for every channel: no email fields."""
+    title: str | None            # email subject; an API's "summary" field
+    text: str                    # cleaned text Beacon matches against
+    original_text: str           # as received, for the ticket and for people
+    reporter: str                # email address, or a user id from the API
+    conversation_key: str | None # email conversation; an API's case id; None if no threads
+    has_external_party: bool     # the channel decides what "external" means
+    hints: dict = field(default_factory=dict)   # optional facts, e.g. {"service": "PayPortal"}
 
 
 @dataclass
@@ -52,6 +63,17 @@ class Outcome:
     ticket: str | None = None    # "INC0012345"
     service: str | None = None   # "PayPortal"
     error: str | None = None
+
+
+Status = Literal["processing", "retrying", "finished"]
+
+
+@dataclass
+class Triage:
+    """What the single AI call returns."""
+    kind: Literal["incident", "request"]
+    short_description: str       # ticket title, e.g. "PayPortal returns error 500 on login"
+    summary: str                 # the user's problem, without signatures or history
 
 
 @dataclass
@@ -163,23 +185,25 @@ class Worker:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class Channel:
+    """Adapter interface. Verbs only: the Task classes own the lifecycle hooks."""
     id: str                      # "outlook-support"
     kind: str                    # "graph-mail"
 
-    # Called by channel.message.process
-    def prepare(self, raw: RawMessage) -> Message | Noise:
-        """Required. All channel-specific rules: noise, thread, cleaning, external check."""
+    def check(self) -> None:
+        """Test the connection and permissions. Raises with a clear message if not OK.
+        Used by `beacon channel:check` and the health screen."""
         raise NotImplementedError
 
-    def on_process_start(self, raw: RawMessage) -> None:
-        """Optional."""
+    def normalize(self, raw: RawMessage) -> Message | Noise:
+        """Required. Channel rules: noise, thread key, clean-up, external check.
+        Deterministic: no AI here."""
+        raise NotImplementedError
 
-    def on_process_retry(self, raw: RawMessage, error: Exception) -> None:
-        """Optional."""
-
-    # Called by channel.message.settle
-    def settle(self, raw: RawMessage, outcome: Outcome) -> None:
-        """Show the outcome in the channel. Does nothing unless the channel overrides it."""
+    def update_status(self, raw: RawMessage, status: Status,
+                      outcome: Outcome | None = None) -> None:
+        """Show where the message is, inside the channel (tags, folders ...).
+        outcome is given only when status == "finished".
+        Default: do nothing, for channels that cannot show status."""
 
 
 class PolledChannel(Channel):
@@ -205,25 +229,39 @@ class OutlookChannel(PolledChannel):
     def fetch(self, cursor: str) -> tuple[list[dict], str]:
         ...                       # Graph delta query on the Inbox; full read of each new email
 
-    # ── process stage ────────────────────────────────────────────────────────
-    def prepare(self, raw: RawMessage) -> Message | Noise:
+    def check(self) -> None:
+        ...                       # read the mailbox's Inbox and its folders; fail clearly if not allowed
+
+    # ── normalize ────────────────────────────────────────────────────────────
+    def normalize(self, raw: RawMessage) -> Message | Noise:
         email = raw.payload
 
         for rule in self.settings["noise_rules"]:              # e.g. out-of-office
             if self._matches(rule, email):
                 return Noise(rule=rule["name"])
 
+        text = self._html_to_text(email["body"])
         return Message(
-            subject=email["subject"],
-            body_text=self._strip_quotes_and_signature(email["body"]),
-            sender=email["from"],
-            thread_key=email.get("conversationId"),
-            has_external_participant=self._any_external(email["to"] + email["cc"]),
+            title=email["subject"],
+            text=self._strip_quotes_and_signature(text),
+            original_text=text,
+            reporter=email["from"],
+            conversation_key=email.get("conversationId"),
+            has_external_party=self._any_external([email["from"]] + email["to"] + email["cc"]),
         )
 
-    # ── settle stage ─────────────────────────────────────────────────────────
-    def settle(self, raw: RawMessage, outcome: Outcome) -> None:
+    # ── update_status ────────────────────────────────────────────────────────
+    def update_status(self, raw, status, outcome=None) -> None:
         graph_id = raw.payload["immutable_id"]
+
+        if status == "processing":
+            self._set_beacon_tags(graph_id, ["Beacon: Processing"])
+            return
+        if status == "retrying":
+            self._set_beacon_tags(graph_id, ["Beacon: Retrying"])
+            return
+
+        # status == "finished": show the outcome.
 
         # 1. Tags: remove Beacon's old tags, keep everyone else's, add the new ones.
         tags = {
@@ -245,11 +283,61 @@ class OutlookChannel(PolledChannel):
 
     # ── private Outlook helpers (not part of the Channel interface) ──────────
     def _matches(self, rule: dict, email: dict) -> bool: ...
+    def _html_to_text(self, html: str) -> str: ...
     def _strip_quotes_and_signature(self, body: str) -> str: ...
     def _any_external(self, addresses: list[str]) -> bool: ...
     def _set_beacon_tags(self, graph_id: str, tags: list[str]) -> None: ...
     def _folder_path(self, template: str, received: str) -> str: ...   # "Incidents/2026/12-December"
     def _move(self, graph_id: str, folder: str) -> None: ...
+
+
+class PartnerApiChannel(Channel):
+    """A pushed channel: another system POSTs JSON to Beacon. Same Message out."""
+    kind = "http-api"
+
+    def __init__(self, id: str, settings: dict):
+        self.id = id
+        self.settings = settings
+
+    def check(self) -> None:
+        ...                       # nothing to connect to; check the API key is configured
+
+    def normalize(self, raw: RawMessage) -> Message | Noise:
+        body = raw.payload        # e.g. {"case_id": "C-88", "user": "u123",
+                                  #       "summary": "Report export fails", "details": "..."}
+        return Message(
+            title=body["summary"],
+            text=body["details"],
+            original_text=body["details"],
+            reporter=body["user"],
+            conversation_key=body.get("case_id"),
+            has_external_party=False,
+            hints={"service": body["service"]} if "service" in body else {},
+        )
+    # update_status not overridden: the API has nowhere to show status.
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5b. Channel registry: built once at start-up from the YAML
+# ─────────────────────────────────────────────────────────────────────────────
+
+CHANNEL_KINDS: dict[str, type[Channel]] = {     # "kind" in YAML -> class
+    "graph-mail": OutlookChannel,
+    "http-api":   PartnerApiChannel,
+}
+CHANNELS: dict[str, Channel] = {}               # channel id -> object
+
+
+def load_channels(yaml_settings: dict) -> None:
+    """Called once when a worker process starts."""
+    for entry in yaml_settings["channels"]:
+        cls = CHANNEL_KINDS[entry["kind"]]                 # "graph-mail" -> OutlookChannel
+        CHANNELS[entry["id"]] = cls(entry["id"], entry)    # "outlook-support" -> OutlookChannel(...)
+
+
+def load_message_and_channel(message_id: int) -> tuple[RawMessage, Channel]:
+    raw = db_load_raw_message(message_id)       # SELECT * FROM raw_messages WHERE id = 5001
+    return raw, CHANNELS[raw.channel_id]        # "outlook-support" -> that OutlookChannel
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -262,16 +350,16 @@ class ProcessMessage(Task):
 
     def on_start(self, ctx):
         raw, channel = load_message_and_channel(ctx.payload["message"])
-        channel.on_process_start(raw)
+        channel.update_status(raw, "processing")
 
     def run(self, ctx) -> Outcome:
         raw, channel = load_message_and_channel(ctx.payload["message"])
 
-        prepared = channel.prepare(raw)                        # channel rules
-        if isinstance(prepared, Noise):
+        msg = channel.normalize(raw)                           # channel rules, no AI
+        if isinstance(msg, Noise):
             return Outcome(kind="noise")
 
-        return beacon_core(prepared, raw)                      # Beacon's own steps
+        return beacon_core(msg, raw)                      # Beacon's own steps
 
     def on_success(self, ctx, outcome: Outcome):
         # One transaction: save the result AND queue the settle task.
@@ -282,7 +370,7 @@ class ProcessMessage(Task):
 
     def on_retry(self, ctx, error, next_try_at):
         raw, channel = load_message_and_channel(ctx.payload["message"])
-        channel.on_process_retry(raw, error)
+        channel.update_status(raw, "retrying")
 
     def on_failure(self, ctx, error):
         # Gave up: "failed" is just another outcome, so it is settled the same way.
@@ -300,7 +388,7 @@ class SettleMessage(Task):
     def run(self, ctx) -> None:
         raw, channel = load_message_and_channel(ctx.payload["message"])
         outcome = db_load_outcome(ctx.payload["message"])
-        channel.settle(raw, outcome)                           # Outlook: tags, then folder
+        channel.update_status(raw, "finished", outcome)       # Outlook: tags, then folder
     # on_failure not overridden: the worker puts it on the failed-tasks list
     # ("outcome saved, settling failed").
 
@@ -310,19 +398,23 @@ class SettleMessage(Task):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def beacon_core(msg: Message, raw: RawMessage) -> Outcome:
-    claim = claim_thread(msg.thread_key, raw.id)               # unique thread row
+    claim = claim_thread(msg.conversation_key, raw.id)               # unique thread row
     if claim.existing_ticket:
         return Outcome(kind="linked", ticket=claim.existing_ticket)
 
     service = match_service(msg)                               # identifiers only, no AI
     if service is None:
-        ticket = create_ticket(msg, group="default-triage", kind="incident")
+        ticket = create_ticket(msg, group="default-triage", kind="incident")   # title = msg.title
         return Outcome(kind="needs_a_person", ticket=ticket)
 
-    kind = ai_incident_or_request(msg)                         # Foundry; unsure → incident
-    ticket = create_ticket(msg, group=service.group, ci=service.source_key, kind=kind)
+    triage = ai_triage(msg, service)                           # the ONE AI call; unsure → incident
+    ticket = create_ticket(msg, group=service.group, ci=service.source_key,
+                           kind=triage.kind,
+                           title=triage.short_description,
+                           description=triage.summary
+                               + "\n\n--- Original message ---\n" + msg.original_text)
     claim.set_ticket(ticket)
-    return Outcome(kind=kind, ticket=ticket, service=service.name)
+    return Outcome(kind=triage.kind, ticket=ticket, service=service.name)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -340,11 +432,12 @@ def db_transaction(): ...
 def db_save_outcome(message_id, outcome): ...
 def db_load_outcome(message_id) -> Outcome: ...
 def dispatch(task_cls, payload, labels=None): ...              # INSERT INTO queue_tasks ...
-def load_message_and_channel(message_id) -> tuple[RawMessage, Channel]: ...
-def claim_thread(thread_key, message_id): ...
+def db_load_raw_message(message_id) -> RawMessage: ...
+def claim_thread(conversation_key, message_id): ...
 def match_service(msg): ...
-def ai_incident_or_request(msg) -> str: ...
-def create_ticket(msg, group, kind, ci=None) -> str: ...      # looks up message id first
+def ai_triage(msg, service) -> Triage: ...                    # Foundry; JSON output checked by pydantic
+def create_ticket(msg, group, kind, ci=None, title=None, description=None) -> str: ...
+    # looks up external id first; with no title, uses msg.title
 def log_warning(text): ...
 def now() -> datetime: return datetime.now()
 def sleep(seconds): ...

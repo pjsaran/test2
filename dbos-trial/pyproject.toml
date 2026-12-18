@@ -1,0 +1,6 @@
+[project]
+name = "dbos-trial"
+version = "0.1.0"
+description = "Small project to try DBOS Transact: steps, retries, recovery, queues, dedup, messages"
+requires-python = ">=3.10"
+dependencies = ["dbos>=3.8,<4"]
