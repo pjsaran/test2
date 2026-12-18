@@ -304,8 +304,8 @@ def main():
         "name": "beacon",
         "system_database_url": settings.db_url,
         "executor_id": "beacon-worker-1",             # fixed, so restarts recover own work
-        "application_version": settings.release,      # set by the deploy, not a code hash
-        "serializer": "json",                         # to confirm in tests
+        "application_version": "beacon-1",            # pinned; see 8.2
+        # portable JSON serialization; see 8.4
     })
     DBOS.launch()
     register_queues()                                 # must come after launch
@@ -398,3 +398,91 @@ filter, pages through the Table API, maps fields, and raises if any page fails.
 
 **`beacon/cli.py`**: `beacon sync run [--no-limit]` enqueues `sync_services` through
 `DBOSClient` with the same `deduplication_id`, so a CLI run and a scheduled run can't overlap.
+
+## 8. Full docs review (llms.txt): what changes for Beacon
+
+Read on 2026-12-18 from `docs.dbos.dev/llms.txt` and about 30 Python, production and
+explanation pages it links. `llms-full.txt` was only partly read. Items marked **change**
+alter the design above; the rest confirm it.
+
+### 8.1 Hard limits from the docs
+
+1. **One DBOS process only, unless we buy Conductor.** The FAQ says "Conductor is required for
+   correct workflow recovery in applications that use more than one process." **Confirms** the
+   section 2 split: `beacon-web` only uses `DBOSClient` and never calls `DBOS.launch()`, so
+   `beacon-worker` is the only DBOS process. **Rule:** never run two workers, and never launch
+   DBOS inside uvicorn workers. Scaling out later means Conductor, or calling
+   `DBOS.recover_workflows([...])` by hand for a dead worker.
+2. **No Enterprise features.** Suspended waits, auto-upgrade, archiving to S3, retention
+   policies, sharding and metrics are Enterprise or Conductor only, and "For production use, the
+   Software License requires applications to connect to DBOS Conductor." Beacon uses only the
+   MIT core.
+3. **No automatic cleanup of old runs (change).** Retention is Conductor only. Without it the
+   DBOS tables grow forever: about 2,900 poll runs per channel per day plus the message runs.
+   Beacon needs its own nightly `prune_runs` scheduled workflow that deletes finished runs older
+   than N days (`DBOS.delete_workflows`, irreversible). N comes from YAML; Beacon's own
+   `outcomes` table keeps the history people look at.
+4. **A waiting workflow holds a thread** ("stays in memory, holding a thread") unless it is
+   suspended, which is Enterprise. **Confirms** section 3.4: no workflow waits for an admin.
+
+### 8.2 Deploys: pin the version and use patches (change)
+
+Recovery only resumes runs whose `application_version` matches the running code. The default
+version is a hash of the code, so every deploy strands in-flight runs (what the trial showed).
+
+* **Pin `application_version`** to a value that changes rarely (for example `"beacon-1"`), not
+  the release number. In-flight runs then resume after an ordinary deploy.
+* **Use `DBOS.patch("name")`** when a deploy changes the steps of a workflow that may be in
+  flight (adds, removes or reorders steps). Old runs take the old path, new runs the new one.
+  Later, `DBOS.deprecate_patch`, then remove.
+* **Bump the pinned version only for a rewrite**, and then drain first (pause the poll
+  schedules, wait for the `messages` queue to empty, deploy). The trial's `stuck` command
+  (`fork_workflow`) is the fallback.
+
+This replaces "Beacon-set version plus drain on every deploy" in decision 35.
+
+### 8.3 Writes to Beacon's tables: use DBOS transactions (change)
+
+DBOS records a transaction's result "atomically in the same database transaction", so a
+retry never applies the write twice. Use `SQLAlchemyDatasource` (created **before**
+`DBOS.launch()`) and `@ds.transaction()` for every step that writes Beacon's tables:
+`save_batch_step`, `record_outcome_step`, `record_filing_failed_step`, `apply_auto_step`,
+`hold_changes_step`, `apply_held_change`. Outside calls (Graph, Foundry, ServiceNow) stay
+`@DBOS.step`. The datasource adds a small `datasource_outputs` table in Beacon's database.
+
+### 8.4 Settings to set explicitly
+
+| Setting | Value | Why |
+|---|---|---|
+| `executor_id` | `"beacon-worker-1"` | Restarts recover their own runs. Default is not documented. |
+| `application_version` | pinned, see 8.2 | |
+| Serialization | `WorkflowSerializationFormat.PORTABLE` (portable JSON) | Readable from SQL and other languages; avoids pickle. Default is pickle. |
+| `max_recovery_attempts` on `@DBOS.workflow` | `5` | Default 100. A message that crashes the worker every time would otherwise loop 100 times. |
+| Queue limits | `worker_concurrency`, not `global_concurrency` | The docs recommend it; global limits also count stuck runs from old versions. |
+| Partition key | always set | On a partitioned queue, a run with no key "stays ENQUEUED and is not dequeued". Beacon falls back to the message ID. |
+| `sys_db_pool_size` | 20 (default) | Keep at 5 or more. |
+| Connection pooler | none, or session mode only | "Do not use a connection pooler in transaction mode." Matters if RDS Proxy is suggested. |
+| `run_migrations` | `False` in production | Run `dbos migrate` as a deploy step with an admin role; the app role then needs no CREATE rights. |
+
+### 8.5 Confirmed as designed
+
+* Each step has its own retries; a finished step never runs again; steps run at least once,
+  so outside calls still need idempotency (the ServiceNow lookup).
+* `deduplication_id` is released when the run finishes, so the sync can run again next time.
+* Schedules fire only in processes that launch DBOS, so `beacon-web` never fires them.
+  Overlap of long scheduled runs is not documented, which section 3.1 already tolerates.
+* A schedule can be paused (`DBOS.pause_schedule`); the stop switch uses it for polling.
+* If Postgres is down, DBOS pauses and continues when it reconnects.
+* Step `timeout_seconds` works for async steps only, so HTTP clients carry their own timeouts.
+  `SetWorkflowTimeout` exists but cancels the run without Beacon recording an outcome, so not
+  used.
+* Tests: `DBOS.reset_system_database(truncate=True)` between tests; SQLite is allowed for unit
+  tests, Postgres for the trial tests.
+
+### 8.6 Beacon must build these itself
+
+* `prune_runs` (8.1.3).
+* Metrics and alerts: counts from Beacon's `outcomes` table plus `list_workflows(status="ERROR")`.
+  Traces through OpenTelemetry if `dbos[otel]` is in Artifactory.
+* An admin "failed or stuck runs" page using `list_workflows`, `resume_workflow` and
+  `fork_workflow` through `DBOSClient`.
