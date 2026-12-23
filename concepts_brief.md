@@ -1706,6 +1706,23 @@ None of these have a baseline today.
     explicit actions. Pulled channels share only `start_cursor` and `fetch`; pushed channels
     share `authenticate` and `parse`. See `dbos_patterns_for_beacon.md` sections 6 and 8.
 
+39. **Four fixes to the DBOS design (2026-12-23).** They resolve the review's four blockers
+    (`dbos_design_review.md` R1 to R4). Details are in `dbos_patterns_for_beacon.md`.
+    * **Replies (R2, section 8.3).** A reply on a thread that already has a ticket creates no
+      new ticket and makes no AI call. It is tagged "Beacon: Reply to INC…" and stays in the
+      Inbox for a person. In Phase 1 this replaces "update that thread's ticket" in decision 13,
+      because Phase 1 never edits a ticket. Someone has to watch the Inbox for replies.
+    * **Handled messages (R1, section 7.3).** `raw_messages.handled_at`, in Beacon's own schema,
+      records that a message is done. The orphan check and the cleanup both use it, so deleting
+      old DBOS runs can't cause email to be processed again.
+    * **Stuck messages (R3, section 7.4).** A message with no outcome after 30 minutes is flagged.
+      If its run is over, it gets an error outcome and the "Beacon: Error" tag; if the run is
+      still waiting or running, it only shows in the banner. The banner works when the worker
+      is down.
+    * **Ticket key (R4, section 8.2).** `beacon:<env>:` plus a hash of the channel and the
+      Outlook immutable message ID, saved in ServiceNow's `correlation_id`. To confirm with the
+      ServiceNow team: field length, index, other users of the field, and business rules.
+
 **Superseded first-review text:** Analysis items 2 (per-app threshold
 location), 9 (setting changed knowledge aside), 11 (approval inside
 ServiceNow), and 13 (monitoring mail is now treated as noise in the draft;

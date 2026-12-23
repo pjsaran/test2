@@ -10,6 +10,10 @@
   only; no pgvector; one AI call per message; Phase 1 is one Outlook mailbox, creates tickets only and
   runs one worker process.
 
+> **Update 2026-12-23:** the four blockers (R1 to R4) are resolved in the design by decision 39 in
+> `concepts_brief.md`. See `dbos_patterns_for_beacon.md` sections 7.3 (R1), 8.3 (R2), 7.4 (R3) and
+> 8.2 (R4). The fixes are designed, not yet built or tested. The findings below are kept as written.
+
 ## Reviewer status
 
 | Reviewer | Lens | Status |
