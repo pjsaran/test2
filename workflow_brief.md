@@ -5,8 +5,8 @@
 * **Status:** Working draft. The Goldfish review ([workflow_review.md](workflow_review.md)) covered the
   version before this one, not the structure in section 2.
 * **Evidence:** the TypeScript shown here passes the type check, except the one marked as a sketch. It ran on
-  DBOS 5.9.0 with fake Outlook, Twitter, Confluence, AI and ServiceNow. The service and knowledge modules
-  were small stand-ins. The real systems have not been tried.
+  DBOS 5.9.0 with fake Outlook, Twitter, Confluence, AI and ServiceNow. The service and knowledge
+  modules have only the rules listed in 2.13. The real systems have not been tried.
 
 ## 1. Overview
 
@@ -17,7 +17,9 @@ This brief decides how the code is organised, so that something new is added wit
 own code. The main ideas:
 
 * **Modules are what Beacon does.** There are three: `service`, `knowledge` and `support`. Each owns its
-  tables, its functions for other modules and the UI, and its interfaces.
+  tables, its functions for other modules and the UI, its interfaces, and **its safety rules**.
+* **Workflows only collect and hand over.** They get data, call AI, and give the result to the module. The
+  module decides what happens to it.
 * **Extensions are what you plug in:** channels, workflows, their steps, and the code that talks to outside
   systems.
 * **A channel** is a place support messages arrive, such as one mailbox.
@@ -33,27 +35,32 @@ own code. The main ideas:
 
 ```
 src/
-  core/                        shared base: starts DBOS, queues, schedules, errors
+  core/                        shared base: starts DBOS, queues, schedules, saved steps, errors
   modules/                     what Beacon does
     service/                   the list of services and their identifiers
     knowledge/                 pages and knowledge
     support/                   messages to tickets
-  extensions/                  everything you add
+  extensions/                  everything you add, grouped by the module it plugs into
     index.ts                   the list of what is switched on
-    channels/                  one folder per mailbox or account
-      app-support/             channel.ts + workflow.ts
-      data-alerts/             channel.ts + workflow.ts
-    steps/                     steps that several workflows use: triage.ts, work-note.ts
-    systems/                   one folder per outside system
-      mail/types.ts            what Outlook and any later mail system share
-      outlook/outlook-channel.ts
-      servicenow/              servicenow-services.ts + servicenow-tickets.ts
-      confluence/confluence-pages.ts
-      openai/openai-triage.ts
+    service/
+      servicenow/              source.ts + workflow.ts + servicenow-services.ts
+    knowledge/
+      confluence/              source.ts + workflow.ts + confluence-pages.ts
+    support/
+      channels/                one folder per mailbox: channel.ts + workflow.ts
+        app-support/
+        data-alerts/
+      channel-types/           reusable classes: outlook-channel.ts, mail.ts
+      ticket-systems/          servicenow-tickets.ts
+      steps/                   steps that several support workflows use: triage.ts, work-note.ts
+    connections/               only how to log in and call a system: servicenow.ts, openai.ts, ...
   settings.ts                  addresses and account names
   app.ts                       joins the modules and the extensions
   main.ts                      starts everything
 ```
+
+If one module uses something, it goes in that module's folder. Logging in to a system and calling it always
+goes in `connections/`, which knows nothing about services, pages or tickets.
 
 | | Module | Extension |
 |---|---|---|
@@ -63,15 +70,15 @@ src/
 | Knows about | Other modules, by their `index.ts` | The interfaces that modules publish |
 | Changes when | Beacon must do something new | You connect something new |
 
-**What support does, and does not do**
+**What a module does, and what an extension does**
 
-| Support | Extensions |
+| Module | Extension |
 |---|---|
-| Its own tables, and functions that the UI and other modules call | Channels: how to talk to Outlook |
-| The interfaces for channels and workflows | Workflows: which steps, in what order |
-| Running the pull and handle jobs on DBOS | The steps: ask AI, write the work note |
-| Retry, the same for every channel | |
-| Saving the ticket record, and preventing a second ticket | |
+| Its tables, and the functions that change them | The workflow: which steps, in what order |
+| Functions that the UI and other modules call | The class that talks to the outside system |
+| The interfaces that extensions follow | Settings: name, how often |
+| Running workflows on DBOS: schedule, queue, retry | Calling AI |
+| Every safety rule and approval | |
 
 ### 2.2 Who may import what
 
@@ -81,7 +88,8 @@ src/
 | `modules/service` | `core` |
 | `modules/knowledge` | `core`, `service` |
 | `modules/support` | `core`, `service`, `knowledge` |
-| `extensions` | The `index.ts` of `core` and of each module, but never DBOS or the database |
+| `extensions/<module>` | The `index.ts` of `core` and of the modules, `connections/`, and its own folder. Never DBOS, the database or another module's extensions |
+| `extensions/connections` | The `index.ts` of `core` |
 | `app.ts`, `main.ts` | Everything |
 
 Lint rules (Oxlint `no-restricted-imports`) enforce this. A module's `index.ts` is its front door: other
@@ -109,17 +117,17 @@ export function createModules(db: Pool) {
 
 ```ts
 // extensions/index.ts
-import { appSupport } from "./channels/app-support/channel.ts";
-import { dataAlerts } from "./channels/data-alerts/channel.ts";
-import { twitterSupport } from "./channels/twitter-support/channel.ts";
-import { ConfluencePages } from "./systems/confluence/confluence-pages.ts";
-import { ServiceNowServices } from "./systems/servicenow/servicenow-services.ts";
-import { ServiceNowTickets } from "./systems/servicenow/servicenow-tickets.ts";
+import { confluenceSource } from "./knowledge/confluence/source.ts";
+import { servicenowSource } from "./service/servicenow/source.ts";
+import { appSupport } from "./support/channels/app-support/channel.ts";
+import { dataAlerts } from "./support/channels/data-alerts/channel.ts";
+import { twitterSupport } from "./support/channels/twitter-support/channel.ts";
+import { ServiceNowTickets } from "./support/ticket-systems/servicenow-tickets.ts";
 
 /** Everything that is switched on. */
 export const extensions = {
-  serviceSources: [new ServiceNowServices()],
-  knowledgeSources: [new ConfluencePages()],
+  serviceSources: [servicenowSource],
+  knowledgeSources: [confluenceSource],
   channels: [appSupport, dataAlerts, twitterSupport],
   ticketSystem: new ServiceNowTickets(),
 };
@@ -149,6 +157,7 @@ schedules that no module asks for any more.
 
 ```ts
 // modules/support/types.ts
+import type { Step } from "../../core/index.ts";
 import type { KnowledgeModule } from "../knowledge/index.ts";
 import type { ServiceModule } from "../service/index.ts";
 
@@ -172,10 +181,6 @@ export type PullResult<M extends Message> = {
   failures: { id: string; reason: string }[];   // arrived, but cannot be read
   bookmark: string;                             // where the next pull starts
 };
-
-/** Runs any action as a saved DBOS step. After a crash or a retry, a finished step is not run again.
- *  "patient" retries for about 30 minutes, "quick" for a few seconds. */
-export type Step = <T>(name: string, action: () => Promise<T>, retries?: "patient" | "quick") => Promise<T>;
 
 export type Failure = { reason: string; failedAction: string | null; hasTicket: boolean };
 
@@ -224,9 +229,8 @@ export interface TicketSystem {
 * `text` holds the subject **and** the body, because matching and AI read only `text`.
 * A push channel can later extend `Channel` with its own method. It also needs a small web service.
 
-The other modules publish one interface each: `ServiceSource` (`name`, `list()`) and `KnowledgeSource`
-(`name`, `pull()`). Their details belong to their own design. Support does not
-use `service` or `knowledge` itself. It only passes them to the workflow.
+The interfaces of the other two modules are in 2.10. Support does not use `service` or `knowledge` itself.
+It only passes them to the workflow.
 
 ```ts
 // modules/support/define-channel.ts
@@ -260,10 +264,10 @@ export function defineChannel<M extends Message, Actions>(settings: {
 }
 ```
 
-### 2.5 A system: Outlook
+### 2.5 A channel type: Outlook
 
 ```ts
-// extensions/systems/mail/types.ts
+// extensions/support/channel-types/mail.ts
 import type { ChannelWorkflow, Message } from "../../../modules/support/index.ts";
 
 export type MailMessage = Message & { subject: string };
@@ -280,7 +284,7 @@ export type MailWorkflow = ChannelWorkflow<MailMessage, MailActions>;
 ```
 
 ```ts
-// extensions/systems/outlook/outlook-channel.ts (a sketch: the calls to Outlook are left out)
+// extensions/support/channel-types/outlook-channel.ts (a sketch: the calls to Outlook are left out)
 export class OutlookChannel implements PullChannel<MailMessage, MailActions> {
   async pull(bookmark: string | null): Promise<PullResult<MailMessage>> { /* new emails since the bookmark */ }
 
@@ -298,7 +302,7 @@ export class OutlookChannel implements PullChannel<MailMessage, MailActions> {
 }
 ```
 
-* `step` comes from support. It saves the action in DBOS and retries it, so an extension never imports DBOS.
+* `step` comes from core. It saves the action in DBOS and retries it, so an extension never imports DBOS.
 * Step names are written by hand. Renaming one breaks runs that have not finished.
 * Every action must be safe to run twice. `move` does nothing if the email is already in that folder.
   `setCategory` replaces only Beacon's own category and keeps the ones people added.
@@ -308,10 +312,10 @@ export class OutlookChannel implements PullChannel<MailMessage, MailActions> {
 ### 2.6 A channel: two files
 
 ```ts
-// extensions/channels/app-support/channel.ts
-import { defineChannel } from "../../../modules/support/index.ts";
-import { OutlookChannel } from "../../systems/outlook/outlook-channel.ts";
-import { settings } from "../../../settings.ts";
+// extensions/support/channels/app-support/channel.ts
+import { defineChannel } from "../../../../modules/support/index.ts";
+import { OutlookChannel } from "../../channel-types/outlook-channel.ts";
+import { settings } from "../../../../settings.ts";
 import { appSupportWorkflow } from "./workflow.ts";
 
 export const appSupport = defineChannel({
@@ -323,10 +327,10 @@ export const appSupport = defineChannel({
 ```
 
 ```ts
-// extensions/channels/app-support/workflow.ts
+// extensions/support/channels/app-support/workflow.ts
 import { triage } from "../../steps/triage.ts";
 import { workNote } from "../../steps/work-note.ts";
-import type { MailWorkflow } from "../../systems/mail/types.ts";
+import type { MailWorkflow } from "../../channel-types/mail.ts";
 
 export const appSupportWorkflow: MailWorkflow = async (message, use) => {
   const { channel, tickets } = use;
@@ -362,8 +366,8 @@ export const appSupportWorkflow: MailWorkflow = async (message, use) => {
 A second Outlook mailbox with a different workflow:
 
 ```ts
-// extensions/channels/data-alerts/workflow.ts
-import type { MailWorkflow } from "../../systems/mail/types.ts";
+// extensions/support/channels/data-alerts/workflow.ts
+import type { MailWorkflow } from "../../channel-types/mail.ts";
 
 export const dataAlertsWorkflow: MailWorkflow = async (message, { channel, tickets }) => {
   if (message.subject.startsWith("Recovered:")) {
@@ -381,10 +385,10 @@ export const dataAlertsWorkflow: MailWorkflow = async (message, { channel, ticke
 A different kind of channel. It has `reply`, and `channel.move` here fails the type check:
 
 ```ts
-// extensions/channels/twitter-support/workflow.ts
+// extensions/support/channels/twitter-support/workflow.ts
 import { triage } from "../../steps/triage.ts";
 import { workNote } from "../../steps/work-note.ts";
-import type { TwitterWorkflow } from "../../systems/twitter/twitter-channel.ts";
+import type { TwitterWorkflow } from "../../channel-types/twitter-channel.ts";
 
 export const twitterSupportWorkflow: TwitterWorkflow = async (message, use) => {
   const { channel, tickets } = use;
@@ -456,10 +460,11 @@ ignores the repeated workflow ID. If a pull is still running, the next one waits
 ```ts
 // modules/support/handle.ts
 import { DBOS } from "@dbos-inc/dbos-sdk";
+import { step as saveStep, type Step } from "../../core/index.ts";
 import type { RegisteredChannel } from "./define-channel.ts";
 import type { MessageStore } from "./store.ts";
-import { retry, ticketSteps } from "./ticket-steps.ts";
-import type { Message, Outcome, Step, TicketSystem, WorkflowContext } from "./types.ts";
+import { ticketSteps } from "./ticket-steps.ts";
+import type { Message, Outcome, TicketSystem, WorkflowContext } from "./types.ts";
 
 export type SupportParts = { ticketSystem: TicketSystem } & Pick<WorkflowContext<never>, "service" | "knowledge">;
 
@@ -470,9 +475,9 @@ export function registerHandle(channel: RegisteredChannel, { ticketSystem, servi
   const { name } = channel;
   async function handle(message: Message): Promise<Outcome> {
     let failed: { action: string; error: unknown } | null = null;
-    const step: Step = async (action, work, retries = "patient") => {
+    const step: Step = async (action, work, retries) => {
       try {
-        return await DBOS.runStep(work, { name: action, ...retry[retries] });
+        return await saveStep(action, work, retries);
       } catch (error) {
         failed = { action, error };
         throw error;
@@ -522,7 +527,7 @@ A workflow has three kinds of step. Each is saved by DBOS and retried.
 | Step | Example | Written in |
 |---|---|---|
 | An action of the channel | `channel.move(...)` | The system's class |
-| Your own | `step("askAI", ...)` | The workflow, or `extensions/steps/` if several workflows use it |
+| Your own | `step("askAI", ...)` | The workflow, or `extensions/support/steps/` if several workflows use it |
 | Support's own | `tickets.create(...)` | `modules/support`, because it owns the ticket records |
 
 A new step needs no change to `core` or `modules`:
@@ -534,13 +539,11 @@ const earlier = await step("countEarlierAlerts", () => countEarlierAlerts(messag
 Two shared steps:
 
 ```ts
-// extensions/steps/triage.ts
-import type { Message, WorkflowContext } from "../../modules/support/index.ts";
-import { OpenAiTriage } from "../systems/openai/openai-triage.ts";
+// extensions/support/steps/triage.ts
+import type { Message, WorkflowContext } from "../../../modules/support/index.ts";
+import { openai } from "../../connections/openai.ts";
 
 export type Advice = { isNoise: boolean; reason: string; title: string; description: string; serviceId: string | null };
-
-const ai = new OpenAiTriage();
 
 export type Triage = { serviceId: string | null; advice: Advice | null };   // no advice: AI did not answer
 
@@ -551,7 +554,7 @@ export async function triage(message: Message, use: Pick<WorkflowContext<never>,
   try {
     advice = await use.step("askAI", async () => {
       const knowledge = await use.knowledge.forServices(services.map((s) => s.id));
-      return ai.triage(message, services, knowledge);
+      return openai.askJson<Advice>("triage", { text: message.text, services, knowledge });
     }, "quick");
   } catch { /* The ticket is created without AI. */ }
   // One match by identifier is certain. AI chooses only when there are none or several.
@@ -561,7 +564,7 @@ export async function triage(message: Message, use: Pick<WorkflowContext<never>,
 ```
 
 ```ts
-// extensions/steps/work-note.ts
+// extensions/support/steps/work-note.ts
 import type { Triage } from "./triage.ts";
 
 /** Only builds text from what it is given, so it does not need to be a saved step. */
@@ -578,37 +581,47 @@ export function workNote({ serviceId, advice }: Triage): string {
 * Do not start a step inside another step.
 * A shared step changes for every workflow that uses it. Renaming it breaks their unfinished runs.
 
-Support's own steps, and the two ways to retry:
+The two ways to retry, and support's own steps:
 
 ```ts
-// modules/support/ticket-steps.ts
-import { createHash } from "node:crypto";
+// core/step.ts
 import { DBOS } from "@dbos-inc/dbos-sdk";
-import type { MessageStore } from "./store.ts";
-import type { Message, TicketSystem, WorkflowContext } from "./types.ts";
+
+/** Runs any action as a saved DBOS step. After a crash or a retry, a finished step is not run again.
+ *  "patient" retries for about 30 minutes, "quick" for a few seconds. */
+export type Step = <T>(name: string, action: () => Promise<T>, retries?: "patient" | "quick") => Promise<T>;
 
 // Only a problem that usually passes is retried. Checked by name, so it also works for a saved error.
 const shouldRetry = (e: unknown) => (e as Error).name === "TemporaryError";
 // One try and 5 retries, after 15s, 45s, 2m 15s, 6m 45s and 20m 15s: about 30 minutes.
-export const retry = {
+const retry = {
   patient: { retriesAllowed: true, maxAttempts: 6, intervalSeconds: 15, backoffRate: 3, shouldRetry },
   quick: { retriesAllowed: true, maxAttempts: 3, intervalSeconds: 2, shouldRetry },
 };
+export const step: Step = (name, action, retries = "patient") => DBOS.runStep(action, { name, ...retry[retries] });
+```
+
+```ts
+// modules/support/ticket-steps.ts
+import { createHash } from "node:crypto";
+import { step } from "../../core/index.ts";
+import type { MessageStore } from "./store.ts";
+import type { Message, TicketSystem, WorkflowContext } from "./types.ts";
 
 /** A short code, because message IDs can be too long for a ServiceNow field. */
 const ticketKey = (channel: string, m: Message) => createHash("sha256").update(`${channel}:${m.id}`).digest("hex").slice(0, 32);
 
 export function ticketSteps(channel: string, ticketSystem: TicketSystem, store: MessageStore): WorkflowContext<never>["tickets"] {
   return {
-    findForConversation: (m) => DBOS.runStep(() => store.findTicket(channel, m), { name: "findTicket", ...retry.quick }),
-    create: (m, ticket) => DBOS.runStep(async () => {
+    findForConversation: (m) => step("findTicket", () => store.findTicket(channel, m), "quick"),
+    create: (m, ticket) => step("createTicket", async () => {
       // Look again: when an old email is retried, a reply may already have made the ticket.
       const existing = await store.findTicket(channel, m);
       if (existing) return existing;
       const made = await ticketSystem.create({ ...ticket, key: ticketKey(channel, m) });
       await store.saveTicket(channel, m, made);   // at once, so a later problem cannot hide it
       return made;
-    }, { name: "createTicket", ...retry.patient }),
+    }),
   };
 }
 ```
@@ -642,33 +655,193 @@ be public.
 not repeated, and the workflow ID stays the same. The create step first looks for a ticket in the same
 conversation, because a reply may have made one in the meantime.
 
-### 2.10 Adding something new
+### 2.10 The service and knowledge modules
 
-| New | What you create | Interface | Also change |
-|---|---|---|---|
-| Another Outlook mailbox | `channels/<name>/` | None, it reuses `OutlookChannel` | Extensions list, address in the settings |
-| SharePoint pages | `systems/sharepoint/` | `KnowledgeSource` | Extensions list |
-| Another list of services | `systems/<name>/` | `ServiceSource` | Extensions list |
-| A step | In the workflow, or in `steps/` | None | Nothing else |
-| Slack | `systems/slack/` and `channels/<name>/` | `PullChannel` | Extensions list, account in the settings |
+They follow the same pattern. A source has a folder with its settings, its workflow and its class.
 
-None of these change `core` or `modules`. Something that every channel needs, such as attachments, does.
+```ts
+// modules/service/types.ts
+import type { Step } from "../../core/index.ts";
 
-### 2.11 What was tested
+/** A service in Beacon. Its ID is the source plus the ID there, such as "servicenow:42". */
+export type Service = { id: string; name: string; supportGroup: string; identifiers: string[] };
+
+/** One service as the source reports it, in Beacon's words. */
+export type ListedService = { sourceId: string; name: string; supportGroup: string; active: boolean };
+
+/** The rule for any system that can list services, such as ServiceNow. */
+export interface ServiceSource {
+  /** Returns the complete list, or throws. */
+  list(): Promise<ListedService[]>;
+}
+
+export type SyncResult = { added: number; renamed: number; waitingForApproval: number };
+
+/** Gets the list and hands it to the module. The module decides what happens to each service. */
+export type ServiceWorkflow = (use: {
+  source: ServiceSource;
+  step: Step;
+  services: { save(list: ListedService[]): Promise<SyncResult> };
+}) => Promise<SyncResult>;
+
+export type ServiceSourceDefinition = { name: string; source: ServiceSource; workflow: ServiceWorkflow; syncEvery: string };
+export const defineServiceSource = (definition: ServiceSourceDefinition) => definition;
+```
+
+```ts
+// extensions/service/servicenow/source.ts
+import { defineServiceSource } from "../../../modules/service/index.ts";
+import { ServiceNowServices } from "./servicenow-services.ts";
+import { servicenowWorkflow } from "./workflow.ts";
+
+export const servicenowSource = defineServiceSource({
+  name: "servicenow",
+  source: new ServiceNowServices(),
+  workflow: servicenowWorkflow,
+  syncEvery: "0 2 * * *",
+});
+```
+
+```ts
+// extensions/service/servicenow/workflow.ts
+import type { ServiceWorkflow } from "../../../modules/service/index.ts";
+
+export const servicenowWorkflow: ServiceWorkflow = async ({ source, step, services }) => {
+  const list = await step("getServices", () => source.list());
+  return services.save(list);
+};
+```
+
+The class only translates the source's words into Beacon's:
+
+```ts
+// extensions/service/servicenow/servicenow-services.ts
+import type { ListedService, ServiceSource } from "../../../modules/service/index.ts";
+import { servicenow } from "../../connections/servicenow.ts";
+
+/** Only translates ServiceNow's words into Beacon's. */
+export class ServiceNowServices implements ServiceSource {
+  async list(): Promise<ListedService[]> {
+    const rows = await servicenow.get("cmdb_ci_service");
+    return rows.map((row) => ({
+      sourceId: row.sys_id,
+      name: row.name,
+      supportGroup: row.group,
+      active: row.operational_status === "operational",
+    }));
+  }
+}
+```
+
+**What happens after `save` is the module's work.** It compares the list with its own tables:
+
+| The list says | The module |
+|---|---|
+| New service | Adds it. It matches nothing until it has identifiers |
+| New name | Changes it |
+| Another support group | Keeps the old group until a person approves |
+| Inactive, or missing | Keeps the service until a person approves, then retires it |
+| A retired service is active again | Keeps it retired until a person approves |
+| A waiting change was undone in the source | Removes it from the waiting list |
+| The same service twice, no services, or fewer than half | Refuses the whole list and changes nothing |
+
+"Fewer than half" is a placeholder for the sharp-drop limit. A service's ID is its source plus the ID there
+(`servicenow:42`), so two sources never mix. `approve` is not given to workflows, so a workflow cannot
+approve its own change.
+
+```ts
+// modules/knowledge/types.ts
+import type { Step } from "../../core/index.ts";
+
+export type ListedPage = { id: string; title: string; version: string };
+
+/** The rule for any system that holds documents, such as Confluence or SharePoint. */
+export interface KnowledgeSource {
+  list(): Promise<ListedPage[]>;
+  read(pageId: string): Promise<string>;
+}
+
+/** Checks the source for changed pages and prepares drafts for a person to approve. */
+export type KnowledgeWorkflow = (use: {
+  source: KnowledgeSource;
+  step: Step;
+  knowledge: {
+    /** The pages that are new or have another version. */
+    findChanged(pages: ListedPage[]): Promise<ListedPage[]>;
+    /** Saves the page and its draft. A draft is never used until a person approves it. */
+    saveDraft(page: ListedPage, draft: { pageText: string; text: string }): Promise<void>;
+    /** Shows the problem in the admin page. The next sync tries this page again. */
+    saveProblem(page: ListedPage, reason: string): Promise<void>;
+  };
+}) => Promise<{ drafted: number; problems: number }>;
+
+export type KnowledgeSourceDefinition = { name: string; source: KnowledgeSource; workflow: KnowledgeWorkflow; syncEvery: string };
+export const defineKnowledgeSource = (definition: KnowledgeSourceDefinition) => definition;
+```
+
+```ts
+// extensions/knowledge/confluence/workflow.ts
+import type { KnowledgeWorkflow } from "../../../modules/knowledge/index.ts";
+import { openai } from "../../connections/openai.ts";
+
+export const confluenceWorkflow: KnowledgeWorkflow = async ({ source, step, knowledge }) => {
+  const pages = await step("listPages", () => source.list());
+  let drafted = 0;
+  let problems = 0;
+  for (const page of await knowledge.findChanged(pages)) {
+    try {
+      const pageText = await step("readPage", () => source.read(page.id), "quick");
+      const draft = await step("askAI", () => openai.askJson<{ text: string }>("draft", { text: pageText }), "quick");
+      await knowledge.saveDraft(page, { pageText, text: draft.text });
+      drafted++;
+    } catch (error) {
+      await knowledge.saveProblem(page, (error as Error).message);   // then carry on with the next page
+      problems++;
+    }
+  }
+  return { drafted, problems };
+};
+```
+
+One page that cannot be read does not stop the others. It is shown in the admin page, keeps its approved
+knowledge, and is tried again at the next sync. A draft is never used until a person approves it.
+
+Jobs are named `service.<source>.sync` and `knowledge.<source>.sync`, one per source, so a broken source
+does not stop another. This replaces `service.sync` and `knowledge.source.sync`.
+
+### 2.11 Adding something new
+
+| New | What you create | Also change |
+|---|---|---|
+| Another list of services | Copy `service/servicenow/`, rewrite the class | Extensions list |
+| SharePoint pages | Copy `knowledge/confluence/`, rewrite the class | Extensions list |
+| Another Outlook mailbox | Copy a folder in `support/channels/` | Extensions list, address in the settings |
+| A step | In the workflow, or in `support/steps/` | Nothing else |
+| Slack | A class in `support/channel-types/` and a folder in `support/channels/` | Extensions list, account in the settings |
+
+A new system also needs a file in `connections/`. None of these change `core` or `modules`. Something that
+every channel needs, such as attachments, does.
+
+### 2.12 What was tested
 
 | Test | Result |
 |---|---|
-| An email whose subject mentions an identifier | Its service was found, its knowledge was used, and a ticket was created |
+| Every row of the "after `save`" table | As described, for ServiceNow with fake data. Approving each kind of change also worked |
+| A second list of services, made by copying the folder (earlier version) | No file in `core` or `modules` changed |
+| A knowledge draft that nobody approved | Not used for a ticket |
+| A knowledge workflow that calls `approve` (earlier version) | Rejected by the type check |
+| One Confluence page cannot be read | The other page was drafted. The next sync caught up |
+| An email whose subject mentions an identifier | Its service was found, its approved knowledge was used, and a ticket was created |
 | `core` and `modules` without `extensions` | Pass the type check |
-| Five imports that break the rules in 2.2 | Lint caught each one |
+| Imports that break the rules in 2.2 | Lint caught each one that was tried |
 | `channel.move` in a Twitter workflow, or a mail workflow on a Twitter channel | Rejected by the type check |
-| One mailbox has a wrong password | Only that mailbox stops |
 | Moving fails | "Needs moving". Retry ran only the move and what follows, and corrected the category |
-| ServiceNow rejects the ticket | "Needs ticket". Retry then created it |
-| AI does not answer | The ticket is created. If one identifier matched, it still has the right service |
-| A new step added to a workflow | No file in `core` or `modules` changed. After a crash in the next step, it was not run again |
 | Process killed during a Twitter reply | The message finished after a restart |
 | A channel removed with unfinished messages | Beacon refused to start, and named the channel |
+| One mailbox has a wrong password (earlier version) | Only that mailbox stops |
+| ServiceNow rejects the ticket (earlier version) | "Needs ticket". Retry then created it |
+| AI does not answer (earlier version) | The ticket is created. If one identifier matched, it still has the right service |
+| A new step added to a workflow (earlier version) | After a crash in the next step, it was not run again |
 | An email and its reply queued together (earlier version) | One ticket. The reply is linked to it |
 | A reply made the ticket, then the first email was retried (earlier version) | Still one ticket |
 | Process killed while creating a ticket (earlier version) | The run finished, but the ticket call was made twice. `create` must look for an existing key first |
@@ -677,7 +850,15 @@ None of these change `core` or `modules`. Something that every channel needs, su
 
 **Not tested:** the 30-minute waits and the real systems.
 
-### 2.12 Weak points
+### 2.13 Agreed rules that are not in this code yet
+
+* **Service:** rejecting a change and remembering it, holding the whole sync (first sync, changed settings,
+  too many changes), the history of runs, and refusing the same identifier on two services.
+* **Knowledge:** pausing lines whose source sentence changed, deleted pages, separate reasons for a page
+  problem, "Probably no change", and suggested identifiers.
+* **Support:** the Retry buttons, the support group on the ticket, and checking AI's answer.
+
+### 2.14 Weak points
 
 1. **A slow ServiceNow can still cause two tickets.** Beacon stops waiting, tries again, and the first
    ticket is not visible yet. Wait longer than ServiceNow normally needs, and ask whether it can enforce
@@ -688,7 +869,7 @@ None of these change `core` or `modules`. Something that every channel needs, su
 5. **If only the last `setCategory` fails,** Beacon tries to show "Needs moving" for an email that has
    already moved.
 6. **Copied workflows drift apart.** Keep only the order of steps in them, and the work in
-   `extensions/steps/` and the channels.
+   the modules, steps and connections. A fix in one copy does not reach the others.
 7. **Support, not the workflow, asks the channel to show a failure.** This is an exception to "the workflow
    decides", so that no copied workflow can forget it.
 8. **Workflows carry more responsibility.** A step that is not safe to repeat can do its work twice, and
@@ -698,8 +879,8 @@ None of these change `core` or `modules`. Something that every channel needs, su
 
 ## 3. Goals vs. Non-Goals
 
-* **In-Scope Goals:** names, folders, modules and extensions, the interfaces of support, the two files of
-  a channel, how DBOS runs them, and what happens when a run fails. Phase 1 builds pull channels for Outlook only.
+* **In-Scope Goals:** names, folders, modules and extensions, the interfaces, the files of a channel
+  and a source, how DBOS runs them, and what happens when a run fails. Phase 1 builds pull channels for Outlook only.
 * **Out-of-Scope Non-Goals:** chat, IMAP, ServiceNow as a channel, pushed messages, matching rules, AI
   prompts and screens.
 
@@ -716,6 +897,8 @@ None of these change `core` or `modules`. Something that every channel needs, su
 * **DBOS calls inside workflow files or extensions.** Rejected: only `core` and `modules` use DBOS.
 * **Channels inside the support module.** Rejected by author: adding one must not touch Beacon's own code.
 * **AI and matching as fixed tools of support.** Rejected by author: a new step would change the module.
+* **Service and knowledge workflows inside their modules.** Rejected by author: every module works the same
+  way, and a new source may need other steps.
 * **The support module inside `core`.** Rejected by author: it is a module like the other two.
 * **`core` also joins the modules.** Rejected: it would import the modules while they import `core`.
 * **A `kind` ("mail", "social") on each channel.** Dropped: one interface does the same job.
@@ -739,19 +922,20 @@ None of these change `core` or `modules`. Something that every channel needs, su
 
 * The word "channel", and the names in section 2.
 * Three folders: `core`, `modules` and `extensions`. Anything new goes into `extensions`.
-* Support owns its tables, functions, interfaces and jobs. Steps belong to extensions, so a new step never
-  changes a module.
+* Each module owns its tables, functions, interfaces, rules and approvals, and runs the workflows. All
+  workflows and steps are in extensions, and only collect data, call AI and hand over the result.
+* Extensions are grouped by the module they plug into. Connections are shared.
 * One workflow file per channel, with no lifecycle hooks. Only the channel talks to the outside system.
 * `pull` always returns a list, and a workflow handles one message.
 * Every call a workflow makes is a saved step with a name written by hand.
 * One message at a time per channel.
 * 5 retries, starting at 15 seconds and tripling, plus Retry in admin.
-* Outlook categories show only a status, from a fixed list.
+* Outlook categories show only a status, from a fixed list. When Beacon gives up, it is "Beacon: Needs
+  ticket" or "Beacon: Needs moving".
 * Phase 1 has pull channels only.
 
 **Proposed, waiting for the author**
 
-* The two category names "Beacon: Needs ticket" and "Beacon: Needs moving".
 * Support, not the workflow, asks the channel to show a failure.
 * When a person has created a missing ticket by hand, they remove "Needs ticket". Retry checks for that
   category first and stops if it is gone. This needs one more method on
